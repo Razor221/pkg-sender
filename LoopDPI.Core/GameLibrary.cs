@@ -6,6 +6,7 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading;
 
 namespace LoopDPI.Core;
 
@@ -88,13 +89,54 @@ public static class GameReader
     }
 
     private static readonly Regex TitleIdRx =
-        new(@"\b(PPSA|PPCS|CUSA|NP[A-Z]{2}|BL[A-Z]{2}|BC[A-Z]{2})\d{5}\b",
+        new(@"(?<![A-Za-z0-9])(PPSA|PPCS|CUSA|NP[A-Z]{2}|BL[A-Z]{2}|BC[A-Z]{2})\d{5}(?![A-Za-z0-9])",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public static string TitleIdFromName(string path)
     {
         var m = TitleIdRx.Match(Path.GetFileName(path));
         return m.Success ? m.Value.ToUpperInvariant() : "";
+    }
+
+    public static ArchiveInspectResult ReadArchive(
+        string archivePath,
+        string? password = null,
+        bool parseHeaders = true,
+        int maxHeaderReadBytes = 16 * 1024 * 1024,
+        CancellationToken ct = default)
+        => ArchiveReader.Inspect(archivePath, password, parseHeaders, maxHeaderReadBytes, ct);
+
+    public static IReadOnlyList<ScannedEntry> ReadAll(
+        string path,
+        string? password = null,
+        bool parseHeaders = true,
+        CancellationToken ct = default)
+    {
+        if (ArchiveVolumeResolver.DetectKindFromPath(path) != ArchiveKind.None)
+        {
+            var res = ReadArchive(path, password, parseHeaders, ct: ct);
+            if (res.Status == ArchiveStatus.Ok)
+            {
+                var list = new List<ScannedEntry>(res.Entries.Count);
+                foreach (var e in res.Entries)
+                {
+                    if (e.PkgInfo != null)
+                        list.Add(new ScannedEntry(ArchivePathHelper.MakeVirtualPath(res.ArchivePath, e.EntryKey), e.PkgInfo));
+                }
+                return list;
+            }
+            if (res.Status == ArchiveStatus.PasswordRequired)
+            {
+                return new[]
+                {
+                    new ScannedEntry(res.ArchivePath, ArchiveReader.BuildLockedStub(res.ArchivePath, res.Kind, res.VolumePaths))
+                };
+            }
+            return Array.Empty<ScannedEntry>();
+        }
+
+        var info = Read(path);
+        return info != null ? new[] { new ScannedEntry(path, info) } : Array.Empty<ScannedEntry>();
     }
 }
 

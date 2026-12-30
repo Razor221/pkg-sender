@@ -10,6 +10,7 @@ namespace LoopDPI.Core;
 public enum TransferState
 {
     Queued,
+    Extracting,
     Active,
     Paused,
     Done,
@@ -23,11 +24,15 @@ public sealed class TransferItem
 {
     public string LocalPath { get; init; } = "";
     public string RemotePath { get; init; } = "";
+    public string? ArchiveEntryKey { get; init; }
     public long Size { get; init; }
     public long Sent { get; set; }
+    public long ExtractedBytes { get; set; }
     public TransferState State { get; set; } = TransferState.Queued;
     public string Message { get; set; } = "";
     public double Percent => Size <= 0 ? 100 : Math.Min(100, Sent * 100.0 / Size);
+    public double ExtractPercent => Size <= 0 ? 100 : Math.Min(100, ExtractedBytes * 100.0 / Size);
+    internal Func<CancellationToken, Action<ExtractionProgress>, Task<(IRangeSource Source, IDisposable? Lease)>>? PrepareSourceAsync { get; init; }
 }
 
 /// <summary>Aggregate progress snapshot for UI binding.</summary>
@@ -56,8 +61,11 @@ public sealed class TransferManager : IDisposable
 
     public IReadOnlyList<TransferItem> Items => _items;
     public bool SkipIfSameSize { get; set; } = true;
+    public string? TempDirectory { get; set; }
+    public bool ExtractArchiveToTemp { get; set; } = false;
     public event Action<TransferProgress>? ProgressChanged;
     public event Action<TransferItem>? ItemChanged;
+    public event Action<ExtractionProgress>? ExtractionProgressChanged;
 
     public TransferManager(ReceiverClient client, int chunkSize)
     {
@@ -96,6 +104,110 @@ public sealed class TransferManager : IDisposable
         {
             string rel = Path.GetRelativePath(localDir, f).Replace('\\', '/');
             EnqueueFile(f, remoteDir.TrimEnd('/') + "/" + rel);
+        }
+    }
+
+    /// <summary>Enqueue an arbitrary <see cref="IRangeSource"/> for chunked upload.</summary>
+    public void EnqueueSource(IRangeSource source, string displayName, string remotePath)
+    {
+        if (source == null)
+            throw new ArgumentNullException(nameof(source));
+        long size = source.Length;
+        _items.Add(new TransferItem
+        {
+            LocalPath = displayName,
+            RemotePath = remotePath,
+            Size = size,
+            PrepareSourceAsync = (_, _) => Task.FromResult<(IRangeSource, IDisposable?)>((source, null)),
+        });
+        _totalBytes += size;
+    }
+
+    /// <summary>
+    /// Enqueue an archive entry. Uses zero-copy Store ZIP direct serving when available,
+    /// zero-temp live RAM streaming by default, or opt-in temp cache extraction when
+    /// <see cref="ExtractArchiveToTemp"/> is true.
+    /// </summary>
+    public void EnqueueArchiveEntry(
+        ArchiveEntryRef entry,
+        long uncompressedSize,
+        string remotePath,
+        string? password = null,
+        ArchiveCacheManager? cache = null)
+    {
+        if (entry == null)
+            throw new ArgumentNullException(nameof(entry));
+        if (uncompressedSize < 0)
+            throw new ArgumentOutOfRangeException(nameof(uncompressedSize));
+
+        string vpath = ArchivePathHelper.MakeVirtualPath(entry.ArchivePath, entry.EntryKey);
+        _items.Add(new TransferItem
+        {
+            LocalPath = vpath,
+            RemotePath = remotePath,
+            ArchiveEntryKey = entry.EntryKey,
+            Size = uncompressedSize,
+            PrepareSourceAsync = async (ct, reportExtract) =>
+            {
+                // 1) Store ZIP zero-copy fast path (rejects encrypted entries via flag 0x0001).
+                if (entry.Kind == ArchiveKind.Zip
+                    && entry.VolumePaths.Count == 1
+                    && StoreZipRangeSource.TryCreate(entry.ArchivePath, entry.EntryKey, out var store)
+                    && store != null)
+                {
+                    return (store, null);
+                }
+
+                // 2) Opt-in temp cache extraction.
+                if (ExtractArchiveToTemp)
+                {
+                    ArchiveCacheManager? ownedMgr = null;
+                    ArchiveCacheManager mgr = cache ?? (ownedMgr = new ArchiveCacheManager(
+                        !string.IsNullOrWhiteSpace(TempDirectory)
+                            ? TempDirectory
+                            : new AppSettings().GetEffectiveTempDir()));
+                    CacheLease? lease = null;
+                    try
+                    {
+                        lease = mgr.Acquire(entry, uncompressedSize, password);
+                        var prog = new Progress<ExtractionProgress>(reportExtract);
+                        await lease.EnsureExtractedAsync(prog, ct).ConfigureAwait(false);
+                        IDisposable cleanup = ownedMgr != null
+                            ? new CompositeDisposable(lease, ownedMgr)
+                            : lease;
+                        return (lease.Source, cleanup);
+                    }
+                    catch
+                    {
+                        try { lease?.Dispose(); } catch { }
+                        try { ownedMgr?.Dispose(); } catch { }
+                        throw;
+                    }
+                }
+
+                // 3) Default: zero-temp bounded-RAM live streaming.
+                var streaming = new StreamingArchiveRangeSource(entry, uncompressedSize, password);
+                return (streaming, streaming);
+            },
+        });
+        _totalBytes += uncompressedSize;
+    }
+
+    private sealed class CompositeDisposable : IDisposable
+    {
+        private readonly IDisposable _first;
+        private readonly IDisposable _second;
+
+        public CompositeDisposable(IDisposable first, IDisposable second)
+        {
+            _first = first;
+            _second = second;
+        }
+
+        public void Dispose()
+        {
+            try { _first.Dispose(); } catch { }
+            try { _second.Dispose(); } catch { }
         }
     }
 
@@ -166,114 +278,159 @@ public sealed class TransferManager : IDisposable
             }
         }
 
-        for (int attempt = 1; attempt <= MaxRetries; attempt++)
+        IRangeSource? preparedSource = null;
+        IDisposable? preparedLease = null;
+        try
         {
-            try
+            for (int attempt = 1; attempt <= MaxRetries; attempt++)
             {
-                WaitIfPaused(ct);
-                ct.ThrowIfCancellationRequested();
-
-                // Resume point from console.
-                long offset = 0;
-                var (sok, exists, size, sreply) = await _client.StatAsync(item.RemotePath, ct);
-                if (!sok)
-                {
-                    if (sreply.Contains("pair required"))
-                    {
-                        Fail(item, sreply);
-                        return;
-                    }
-                    // stat failed (payload without file endpoints?) — start at 0.
-                }
-                else if (exists)
-                {
-                    if (SkipIfSameSize && size == item.Size && item.Size > 0)
-                    {
-                        item.Sent = item.Size;
-                        item.State = TransferState.Skipped;
-                        item.Message = "already on console";
-                        _doneBytes += item.Size;
-                        ItemChanged?.Invoke(item);
-                        return;
-                    }
-                    if (size > 0 && size < item.Size)
-                        offset = size; // resume partial
-                    else if (size > item.Size)
-                        offset = 0; // remote bigger — overwrite from scratch
-                }
-
-                using var fs = new FileStream(item.LocalPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                fs.Seek(offset, SeekOrigin.Begin);
-                var buf = new byte[_chunkSize];
-                long sent = offset;
-                item.Sent = sent;
-                while (sent < item.Size)
+                try
                 {
                     WaitIfPaused(ct);
                     ct.ThrowIfCancellationRequested();
-                    int want = (int)Math.Min(buf.Length, item.Size - sent);
-                    int got = await fs.ReadAsync(buf.AsMemory(0, want), ct);
-                    if (got == 0)
-                        break;
-                    var (wok, wreply) = await _client.WriteChunkAsync(item.RemotePath, sent, buf, got, ct);
-                    if (!wok)
+
+                    // Resume point from console (checked BEFORE preparing/extracting an archive).
+                    long offset = 0;
+                    var (sok, exists, size, sreply) = await _client.StatAsync(item.RemotePath, ct);
+                    if (!sok)
                     {
-                        if (wreply.Contains("pair required"))
+                        if (sreply.Contains("pair required"))
                         {
-                            Fail(item, wreply);
+                            Fail(item, sreply);
                             return;
                         }
-                        throw new IOException("write failed: " + wreply);
+                        // stat failed (payload without file endpoints?) — start at 0.
                     }
-                    sent += got;
+                    else if (exists)
+                    {
+                        if (SkipIfSameSize && size == item.Size && item.Size > 0)
+                        {
+                            item.Sent = item.Size;
+                            item.State = TransferState.Skipped;
+                            item.Message = "already on console";
+                            _doneBytes += item.Size;
+                            ItemChanged?.Invoke(item);
+                            return;
+                        }
+                        if (size > 0 && size < item.Size)
+                            offset = size; // resume partial
+                        else if (size > item.Size)
+                            offset = 0; // remote bigger — overwrite from scratch
+                    }
+
+                    if (item.PrepareSourceAsync != null && preparedSource == null)
+                    {
+                        if (ExtractArchiveToTemp && !string.IsNullOrEmpty(item.ArchiveEntryKey))
+                        {
+                            item.State = TransferState.Extracting;
+                            item.Message = "extracting…";
+                            ItemChanged?.Invoke(item);
+                        }
+
+                        var (src, lease) = await item.PrepareSourceAsync(ct, ep =>
+                        {
+                            item.ExtractedBytes = ep.ExtractedBytes;
+                            item.State = ep.IsComplete ? TransferState.Active : TransferState.Extracting;
+                            item.Message = ep.IsComplete ? "sending…" : $"extracting {ep.Percent:F0}%";
+                            ExtractionProgressChanged?.Invoke(ep);
+                            ItemChanged?.Invoke(item);
+                        });
+                        preparedSource = src;
+                        preparedLease = lease;
+                        item.State = TransferState.Active;
+                        ItemChanged?.Invoke(item);
+                    }
+
+                    using Stream fs = preparedSource != null
+                        ? preparedSource.OpenAt(offset)
+                        : OpenLocalAt(item.LocalPath, offset);
+                    var buf = new byte[_chunkSize];
+                    long sent = offset;
                     item.Sent = sent;
-                    _doneBytes += got;
+                    while (sent < item.Size)
+                    {
+                        WaitIfPaused(ct);
+                        ct.ThrowIfCancellationRequested();
+                        int want = (int)Math.Min(buf.Length, item.Size - sent);
+                        int got = await fs.ReadAsync(buf.AsMemory(0, want), ct);
+                        if (got == 0)
+                            break;
+                        var (wok, wreply) = await _client.WriteChunkAsync(item.RemotePath, sent, buf, got, ct);
+                        if (!wok)
+                        {
+                            if (wreply.Contains("pair required"))
+                            {
+                                Fail(item, wreply);
+                                return;
+                            }
+                            throw new IOException("write failed: " + wreply);
+                        }
+                        sent += got;
+                        item.Sent = sent;
+                        _doneBytes += got;
+                        ItemChanged?.Invoke(item);
+                    }
+
+                    var (dok, dreply) = await _client.DoneAsync(item.RemotePath, item.Size, ct);
+                    if (!dok)
+                        throw new IOException("done failed: " + dreply);
+
+                    // Verify final size on console.
+                    var (vok, vexists, vsize, _) = await _client.StatAsync(item.RemotePath, ct);
+                    if (vok && vexists && vsize != item.Size)
+                        throw new IOException($"verify failed: console has {vsize}, expected {item.Size}");
+
+                    item.State = TransferState.Done;
+                    item.Message = offset > 0 ? "resumed + done" : "done";
                     ItemChanged?.Invoke(item);
+                    return;
                 }
-
-                var (dok, dreply) = await _client.DoneAsync(item.RemotePath, item.Size, ct);
-                if (!dok)
-                    throw new IOException("done failed: " + dreply);
-
-                // Verify final size on console.
-                var (vok, vexists, vsize, _) = await _client.StatAsync(item.RemotePath, ct);
-                if (vok && vexists && vsize != item.Size)
-                    throw new IOException($"verify failed: console has {vsize}, expected {item.Size}");
-
-                item.State = TransferState.Done;
-                item.Message = offset > 0 ? "resumed + done" : "done";
-                ItemChanged?.Invoke(item);
-                return;
-            }
-            catch (OperationCanceledException)
-            {
-                item.State = TransferState.Cancelled;
-                item.Message = "cancelled";
-                ItemChanged?.Invoke(item);
-                return;
-            }
-            catch (Exception ex) when (attempt < MaxRetries)
-            {
-                item.Message = $"retry {attempt}/{MaxRetries}: {Short(ex.Message)}";
-                ItemChanged?.Invoke(item);
-                try
-                {
-                    await Task.Delay(1000 * attempt, ct);
-                }
-                catch
+                catch (OperationCanceledException)
                 {
                     item.State = TransferState.Cancelled;
                     item.Message = "cancelled";
                     ItemChanged?.Invoke(item);
                     return;
                 }
-            }
-            catch (Exception ex)
-            {
-                Fail(item, ex.Message);
-                return;
+                catch (InsufficientDiskSpaceException ex)
+                {
+                    Fail(item, ex.Message);
+                    return;
+                }
+                catch (Exception ex) when (attempt < MaxRetries)
+                {
+                    item.Message = $"retry {attempt}/{MaxRetries}: {Short(ex.Message)}";
+                    ItemChanged?.Invoke(item);
+                    try
+                    {
+                        await Task.Delay(1000 * attempt, ct);
+                    }
+                    catch
+                    {
+                        item.State = TransferState.Cancelled;
+                        item.Message = "cancelled";
+                        ItemChanged?.Invoke(item);
+                        return;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Fail(item, ex.Message);
+                    return;
+                }
             }
         }
+        finally
+        {
+            try { preparedLease?.Dispose(); } catch { }
+        }
+    }
+
+    private static FileStream OpenLocalAt(string path, long offset)
+    {
+        var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        fs.Seek(offset, SeekOrigin.Begin);
+        return fs;
     }
 
     private static void Fail(TransferItem item, string reply)

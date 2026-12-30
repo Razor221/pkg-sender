@@ -27,6 +27,15 @@ public sealed class PkgInfo
     public string Digest { get; init; } = "";
     public byte[]? IconData { get; init; }
     public List<PkgParam> Params { get; init; } = new();
+    public string? ArchivePath { get; init; }
+    public string? ArchiveEntryKey { get; init; }
+    public string ArchiveFormat { get; init; } = "";
+    public bool IsArchiveCompressed { get; init; }
+    public bool IsEncrypted { get; init; }
+    public bool PasswordRequired { get; init; }
+    public bool IsSolidDeferred { get; init; }
+    public IReadOnlyList<string>? ArchiveVolumes { get; init; }
+    public bool IsArchived => !string.IsNullOrEmpty(ArchivePath);
 
     public Bitmap? Cover
     {
@@ -49,14 +58,20 @@ public sealed class PkgInfo
 
 public static class PkgReader
 {
-    public static PkgInfo? Read(Stream input)
+    public static PkgInfo? Read(Stream input) => Read(input, packageSizeOverride: null);
+
+    public static PkgInfo? Read(Stream input, long? packageSizeOverride)
     {
         // PS4 first (param.sfo), PS5 fallback (param.json).
         try
         {
-            var info = ReadPs4(input);
+            var info = ReadPs4(input, packageSizeOverride);
             if (info != null && (!string.IsNullOrEmpty(info.ContentId) || !string.IsNullOrEmpty(info.Title)))
                 return info;
+        }
+        catch (PrefixBudgetExceededException)
+        {
+            return null;
         }
         catch
         {
@@ -64,7 +79,11 @@ public static class PkgReader
         try
         {
             input.Position = 0;
-            return ReadPs5(input);
+            return ReadPs5(input, packageSizeOverride);
+        }
+        catch (PrefixBudgetExceededException)
+        {
+            return null;
         }
         catch
         {
@@ -72,7 +91,47 @@ public static class PkgReader
         }
     }
 
-    private static PkgInfo? ReadPs4(Stream input)
+    /// <summary>
+    /// Reads PKG header metadata and icon from a non-seekable (e.g. compressed archive entry)
+    /// stream using a bounded in-memory prefix buffer. Fails fast and returns null if parsing
+    /// would require seeking or reading past <paramref name="maxReadBytes"/>.
+    /// </summary>
+    public static PkgInfo? ReadHeaderPrefix(
+        Stream nonSeekableStream,
+        long uncompressedSize,
+        int maxReadBytes = 16 * 1024 * 1024)
+    {
+        if (nonSeekableStream == null || uncompressedSize < 0 || maxReadBytes <= 0)
+            return null;
+        try
+        {
+            using var prefix = new PrefixBufferedSeekStream(nonSeekableStream, uncompressedSize, maxReadBytes, leaveOpen: true);
+            return Read(prefix, uncompressedSize);
+        }
+        catch (PrefixBudgetExceededException)
+        {
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool TryReadExact(Stream s, Span<byte> buffer)
+    {
+        int total = 0;
+        while (total < buffer.Length)
+        {
+            int n = s.Read(buffer[total..]);
+            if (n <= 0)
+                return false;
+            total += n;
+        }
+        return true;
+    }
+
+    private static PkgInfo? ReadPs4(Stream input, long? packageSizeOverride = null)
     {
         // PS4 packages share the CNT container layout; param.sfo carries
         // TITLE/CONTENT_ID/TITLE_ID/CATEGORY (entry 0x1000, "param.sfo").
@@ -127,7 +186,7 @@ public static class PkgReader
             IsDlc = category.Equals("ac", StringComparison.OrdinalIgnoreCase),
             Platform = "PS4",
             Description = $"[PS4] {title}",
-            PackageSize = input.Length,
+            PackageSize = packageSizeOverride ?? input.Length,
             Digest = cnt.Digest,
             IconData = icon,
             Params = pars,
@@ -135,7 +194,7 @@ public static class PkgReader
     }
 
     // Minimal PS5 CNT/FIH reader: header + entry table + param.json + icon.
-    private static PkgInfo? ReadPs5(Stream input)
+    private static PkgInfo? ReadPs5(Stream input, long? packageSizeOverride = null)
     {
         var cnt = CntImage.Open(input);
         if (cnt == null || string.IsNullOrWhiteSpace(cnt.ContentId))
@@ -220,7 +279,8 @@ public static class PkgReader
             Version = version,
             IsDlc = IsDlcHeuristic(title, contentId),
             Description = $"[PS5 {(isPatch ? "Update" : cnt.IsMeta ? "Meta" : cnt.IsDebug ? "Debug" : "Retail")}] {title}",
-            PackageSize = input.Length,
+            PackageSize = packageSizeOverride ?? input.Length,
+            Digest = cnt.Digest,
             IconData = iconBytes.Length > 0 ? iconBytes : null,
             Params = pars,
         };
@@ -255,7 +315,7 @@ public static class PkgReader
                     return null;
                 Span<byte> magic = stackalloc byte[4];
                 input.Position = 0;
-                if (input.Read(magic) != 4)
+                if (!TryReadExact(input, magic))
                     return null;
                 long cntBase;
                 bool isDebug, isMeta, isLih = false;
@@ -263,7 +323,7 @@ public static class PkgReader
                 {
                     Span<byte> fih = stackalloc byte[0x60];
                     input.Position = 0;
-                    if (input.Read(fih) != fih.Length)
+                    if (!TryReadExact(input, fih))
                         return null;
                     isDebug = fih[0x05] == 0x00;
                     isMeta = false;
@@ -280,7 +340,7 @@ public static class PkgReader
                     // 0x20, whose +0x58 points at the CNT).
                     Span<byte> lih = stackalloc byte[0x60];
                     input.Position = 0;
-                    if (input.Read(lih) != lih.Length)
+                    if (!TryReadExact(input, lih))
                         return null;
                     isDebug = true;
                     isMeta = false;
@@ -301,7 +361,8 @@ public static class PkgReader
                 }
                 byte[] hdr = new byte[0x5A0];
                 input.Position = cntBase;
-                input.ReadExactly(hdr);
+                if (!TryReadExact(input, hdr))
+                    return null;
                 if (hdr[0] != 0x7F || hdr[1] != (byte)'C' || hdr[2] != (byte)'N' || hdr[3] != (byte)'T')
                     return null;
                 uint count = ReadU32BE(hdr, 0x10);
@@ -310,7 +371,8 @@ public static class PkgReader
                     return null;
                 byte[] table = new byte[(long)count * 0x20];
                 input.Position = cntBase + tableOff;
-                input.ReadExactly(table);
+                if (!TryReadExact(input, table))
+                    return null;
 
                 var raw = new List<(uint Id, uint NameOff, uint Flags, uint DataOff, uint DataSize)>();
                 for (int i = 0; i < count; i++)
@@ -328,7 +390,7 @@ public static class PkgReader
                 {
                     byte[] nb = new byte[nt.DataSize];
                     input.Position = cntBase + nt.DataOff;
-                    if (input.Read(nb, 0, nb.Length) == nb.Length)
+                    if (TryReadExact(input, nb))
                     {
                         int s = 0;
                         for (int i = 0; i <= nb.Length; i++)
@@ -356,6 +418,10 @@ public static class PkgReader
                     img.Entries.Add((e.Id, names.TryGetValue(e.NameOff, out var n) ? n : "", e.Flags, e.DataOff, e.DataSize));
                 return img;
             }
+            catch (PrefixBudgetExceededException)
+            {
+                throw;
+            }
             catch
             {
                 return null;
@@ -376,9 +442,13 @@ public static class PkgReader
                 {
                     Span<byte> m = stackalloc byte[4];
                     input.Position = off;
-                    if (input.Read(m) != 4 || m[0] != 0x7F || m[1] != (byte)'C' || m[2] != (byte)'N' || m[3] != (byte)'T')
+                    if (!TryReadExact(input, m) || m[0] != 0x7F || m[1] != (byte)'C' || m[2] != (byte)'N' || m[3] != (byte)'T')
                         return 0;
                     return off;
+                }
+                catch (PrefixBudgetExceededException)
+                {
+                    return 0;
                 }
                 finally
                 {
@@ -394,24 +464,28 @@ public static class PkgReader
             }
             // Fallback: inner FIH at 0x20, CNT at inner + FIH[0x58].
             ulong inner = ReadU64LE(lih.Slice(0x20, 8));
-            if (inner > 0 && inner <= (ulong)input.Length - 0x60)
+            if (inner > 0 && (ulong)input.Length >= 0x60 && inner <= (ulong)input.Length - 0x60)
             {
                 long save = input.Position;
                 try
                 {
                     Span<byte> fih = stackalloc byte[0x60];
                     input.Position = (long)inner;
-                    if (input.Read(fih) == fih.Length &&
+                    if (TryReadExact(input, fih) &&
                         fih[0] == 0x7F && fih[1] == (byte)'F' && fih[2] == (byte)'I' && fih[3] == (byte)'H')
                     {
                         ulong emb = ReadU64LE(fih.Slice(0x58, 8));
-                        if (emb > 0 && inner + emb <= (ulong)input.Length)
+                        if (emb > 0 && inner <= (ulong)input.Length && emb <= (ulong)input.Length - inner)
                         {
                             long ok = Probe((long)(inner + emb));
                             if (ok > 0)
                                 return ok;
                         }
                     }
+                }
+                catch (PrefixBudgetExceededException)
+                {
+                    return 0;
                 }
                 finally
                 {
@@ -461,7 +535,11 @@ public static class PkgReader
                     return Array.Empty<byte>();
                 byte[] b = new byte[e.DataSize];
                 _input.Position = CntBase + e.DataOff;
-                return _input.Read(b, 0, b.Length) == b.Length ? b : Array.Empty<byte>();
+                return TryReadExact(_input, b) ? b : Array.Empty<byte>();
+            }
+            catch (PrefixBudgetExceededException)
+            {
+                return Array.Empty<byte>();
             }
             catch
             {
@@ -539,17 +617,27 @@ public static class PkgReader
                 ushort fmt = (ushort)(b[o + 2] | (b[o + 3] << 8));
                 int len = b[o + 4] | (b[o + 5] << 8) | (b[o + 6] << 16) | (b[o + 7] << 24);
                 uint dataOff = (uint)(b[o + 12] | (b[o + 13] << 8) | (b[o + 14] << 16) | (b[o + 15] << 24));
-                string name = CStr(b, (int)(keyTab + keyOff));
+                ulong keyPos = (ulong)keyTab + keyOff;
+                if (keyPos >= (ulong)b.Length)
+                    throw new InvalidDataException("SFO OOB");
+                string name = CStr(b, (int)keyPos);
+                ulong dataPos = (ulong)dataTab + dataOff;
                 if (fmt == 0x404)
                 {
-                    uint v = Ru32(b, (int)(dataTab + dataOff));
+                    if (dataPos > (ulong)b.Length || (ulong)b.Length - dataPos < 4)
+                        throw new InvalidDataException("SFO OOB");
+                    uint v = Ru32(b, (int)dataPos);
                     dict[name] = new SfoValue(true, "", v);
                 }
                 else if (fmt == 0x204 || fmt == 0x4)
                 {
-                    int slen = fmt == 0x204 ? Math.Max(0, len - 1) : Math.Max(0, len);
-                    int start = (int)(dataTab + dataOff);
-                    if (start < 0 || start + slen > b.Length)
+                    if (len < 0)
+                        throw new InvalidDataException("bad SFO string");
+                    int slen = fmt == 0x204 ? Math.Max(0, len - 1) : len;
+                    if (dataPos > (ulong)b.Length || (ulong)(uint)slen > (ulong)b.Length - dataPos)
+                        throw new InvalidDataException("bad SFO string");
+                    int start = (int)dataPos;
+                    if ((uint)start + (uint)slen > (uint)b.Length)
                         throw new InvalidDataException("bad SFO string");
                     string s = Encoding.UTF8.GetString(b, start, slen).Trim('\x0');
                     dict[name] = new SfoValue(false, s, 0);
@@ -612,13 +700,17 @@ public static class PkgReader
     {
         try
         {
-            if (cntBase + 0xFE0 + 32 > input.Length)
+            if (cntBase < 0 || input.Length < 0xFE0 + 32 || cntBase > input.Length - (0xFE0 + 32))
                 return "";
             byte[] d = new byte[32];
             input.Position = cntBase + 0xFE0;
-            if (input.Read(d, 0, 32) != 32)
+            if (!TryReadExact(input, d))
                 return "";
             return Convert.ToHexString(d);
+        }
+        catch (PrefixBudgetExceededException)
+        {
+            return "";
         }
         catch
         {

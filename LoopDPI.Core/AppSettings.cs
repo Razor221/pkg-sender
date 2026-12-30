@@ -14,6 +14,15 @@ public sealed class AppSettings
     public bool AboutShown { get; set; } = false;
     /// <summary>Last folder-picker location (parent of the last pick) — the picker reopens there.</summary>
     public string LastPickFolder { get; set; } = "";
+    /// <summary>Optional temp directory for opt-in archive extraction cache (empty = OS temp default).</summary>
+    public string TempDir { get; set; } = "";
+    /// <summary>Opt-in: extract compressed archives to TempDir instead of live RAM streaming (default false).</summary>
+    public bool ExtractArchiveToTemp { get; set; } = false;
+
+    public string GetEffectiveTempDir() =>
+        !string.IsNullOrWhiteSpace(TempDir)
+            ? TempDir
+            : Path.Combine(Path.GetTempPath(), "PkgSender", "archive-cache");
 
     public AppSettings()
     {
@@ -28,14 +37,16 @@ public sealed class AppSettings
     public static string FilePath =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LoopDPI-Sender", "settings.json");
 
-    public static AppSettings Load()
+    public static AppSettings Load() => Load(FilePath);
+
+    public static AppSettings Load(string filePath)
     {
         var s = new AppSettings();
         try
         {
-            if (File.Exists(FilePath))
+            if (File.Exists(filePath))
             {
-                var loaded = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath));
+                var loaded = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(filePath));
                 if (loaded == null)
                     return s;
                 if (!string.IsNullOrWhiteSpace(loaded.PsIp))
@@ -50,6 +61,9 @@ public sealed class AppSettings
                 s.AboutShown = loaded.AboutShown;
                 if (!string.IsNullOrWhiteSpace(loaded.LastPickFolder))
                     s.LastPickFolder = loaded.LastPickFolder.Trim();
+                if (!string.IsNullOrWhiteSpace(loaded.TempDir))
+                    s.TempDir = loaded.TempDir.Trim();
+                s.ExtractArchiveToTemp = loaded.ExtractArchiveToTemp;
                 return s;
             }
         }
@@ -59,12 +73,14 @@ public sealed class AppSettings
         return s;
     }
 
-    public void Save()
+    public void Save() => Save(FilePath);
+
+    public void Save(string filePath)
     {
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(this));
+            Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
+            File.WriteAllText(filePath, JsonSerializer.Serialize(this));
         }
         catch
         {

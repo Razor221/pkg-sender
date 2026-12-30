@@ -81,3 +81,40 @@ public sealed class SentStateTextConverter : IValueConverter
     public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
         => throw new NotSupportedException();
 }
+
+/// <summary>Archive card badge color: LOCKED red, ZIP blue, RAR purple, 7Z amber.</summary>
+public sealed class ArchiveBadgeConverter : IValueConverter
+{
+    public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
+    {
+        string s = (value as string)?.Trim().ToLowerInvariant() ?? "";
+        if (s == "locked")
+            return new SolidColorBrush(Color.Parse("#EF4444"));
+        if (s.StartsWith("zip"))
+            return new SolidColorBrush(Color.Parse("#60A5FA"));
+        if (s.StartsWith("rar"))
+            return new SolidColorBrush(Color.Parse("#C084FC"));
+        if (s.StartsWith("7z"))
+            return new SolidColorBrush(Color.Parse("#F59E0B"));
+        return new SolidColorBrush(Color.Parse("#A1A1AA"));
+    }
+
+    public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => throw new NotSupportedException();
+}
+
+/// <summary>Queue row state/progress color: preparing/extracting amber, sent green, failed red.</summary>
+public sealed class QueueStateBrushConverter : IValueConverter
+{
+    public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => (value as string)?.ToLowerInvariant() switch
+        {
+            "sent" => new SolidColorBrush(Color.Parse("#4FD1A1")),
+            "preparing" or "extracting" => new SolidColorBrush(Color.Parse("#E5B25C")),
+            "failed" => new SolidColorBrush(Color.Parse("#F87171")),
+            _ => new SolidColorBrush(Color.Parse("#E4E4E7")),
+        };
+
+    public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => throw new NotSupportedException();
+}

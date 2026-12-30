@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
 using Avalonia;
@@ -9,27 +10,113 @@ namespace PkgSender.ViewModels;
 public sealed class GameItem : ReactiveObject
 {
     public string Path { get; init; } = "";
-    public string Title { get; init; } = "";
-    public string Meta { get; init; } = "";
+    private string _title = "";
+    public string Title
+    {
+        get => _title;
+        set { this.RaiseAndSetIfChanged(ref _title, value); _searchHay = null; }
+    }
+
+    private string _meta = "";
+    public string Meta { get => _meta; set => this.RaiseAndSetIfChanged(ref _meta, value); }
+
     public string SizeText { get; init; } = "";
     public long SizeBytes { get; init; }
-    public string Platform { get; init; } = "";
+
+    private string _platform = "";
+    public string Platform { get => _platform; set => this.RaiseAndSetIfChanged(ref _platform, value); }
+
     public string Format { get; init; } = "pkg";
     public string FormatLabel { get; init; } = "PKG";
     public bool IsFolder { get; init; }
-    public string ContentId { get; init; } = "";
-    public string TitleId { get; init; } = "";
-    public string Version { get; init; } = "";
-    public Bitmap? Cover { get; init; }
-    public bool HasCover { get; init; }
+
+    private string _contentId = "";
+    public string ContentId
+    {
+        get => _contentId;
+        set { this.RaiseAndSetIfChanged(ref _contentId, value); _searchHay = null; }
+    }
+
+    private string _titleId = "";
+    public string TitleId { get => _titleId; set => this.RaiseAndSetIfChanged(ref _titleId, value); }
+
+    private string _version = "";
+    public string Version { get => _version; set => this.RaiseAndSetIfChanged(ref _version, value); }
+
+    private string _digest = "";
+    public string Digest { get => _digest; set => this.RaiseAndSetIfChanged(ref _digest, value); }
+
+    private string _contentType = "";
+    public string ContentType { get => _contentType; set => this.RaiseAndSetIfChanged(ref _contentType, value); }
+
+    // Archive origin metadata (empty defaults for loose files).
+    public string ArchivePath { get; init; } = "";
+    public string ArchiveEntryKey { get; init; } = "";
+    public string ArchiveFormat { get; init; } = ""; // "" | "zip" | "rar" | "7z"
+    public string ArchiveBadgeLabel { get; init; } = ""; // "ZIP" | "ZIP • STORE" | "RAR" | "7Z" | "LOCKED"
+    public bool IsArchived => !string.IsNullOrEmpty(ArchivePath);
+    public bool IsArchiveCompressed { get; init; }
+    public bool IsEncrypted { get; init; }
+    public bool PasswordRequired { get; init; }
+
+    private bool _isSolidDeferred;
+    public bool IsSolidDeferred { get => _isSolidDeferred; set => this.RaiseAndSetIfChanged(ref _isSolidDeferred, value); }
+
+    public IReadOnlyList<string>? ArchiveVolumes { get; init; }
+    public string OriginTooltip { get; init; } = "";
+    public string PhysicalPath => IsArchived ? ArchivePath : Path;
+    public string DisplayFileName =>
+        IsArchived && !string.IsNullOrEmpty(ArchiveEntryKey)
+            ? System.IO.Path.GetFileName(ArchiveEntryKey)
+            : System.IO.Path.GetFileName(PhysicalPath);
+
+    private Bitmap? _cover;
+    public Bitmap? Cover { get => _cover; set => this.RaiseAndSetIfChanged(ref _cover, value); }
+
+    private bool _hasCover;
+    public bool HasCover
+    {
+        get => _hasCover;
+        set
+        {
+            this.RaiseAndSetIfChanged(ref _hasCover, value);
+            this.RaisePropertyChanged(nameof(NoCover));
+        }
+    }
+
     public bool NoCover => !HasCover;
-    public byte[]? IconData { get; init; }
-    public bool IsPs5 { get; init; }
-    public bool IsPs4 { get; init; }
-    public bool IsDlc { get; init; }
+    public byte[]? IconData { get; set; }
+
+    private bool _isPs5;
+    public bool IsPs5 { get => _isPs5; set => this.RaiseAndSetIfChanged(ref _isPs5, value); }
+
+    private bool _isPs4;
+    public bool IsPs4 { get => _isPs4; set => this.RaiseAndSetIfChanged(ref _isPs4, value); }
+
+    private bool _isDlc;
+    public bool IsDlc { get => _isDlc; set => this.RaiseAndSetIfChanged(ref _isDlc, value); }
+
     // Family linking: updates/DLCs of one title stay visibly together.
-    public string FamilyKey { get; init; } = "";
-    public string Role { get; init; } = "Game"; // Game | Patch | DLC | Image
+    private string _familyKey = "";
+    public string FamilyKey
+    {
+        get => _familyKey;
+        set { this.RaiseAndSetIfChanged(ref _familyKey, value); _searchHay = null; }
+    }
+
+    private string _role = "Game"; // Game | Patch | DLC | Image
+    public string Role
+    {
+        get => _role;
+        set
+        {
+            this.RaiseAndSetIfChanged(ref _role, value);
+            this.RaisePropertyChanged(nameof(IsImage));
+            this.RaisePropertyChanged(nameof(IsPatch));
+            this.RaisePropertyChanged(nameof(ShowFamilyLinks));
+        }
+    }
+
     public bool IsImage => Role == "Image";
     public bool IsPatch => Role == "Patch";
     public int FamilyCount { get; set; }
@@ -47,10 +134,13 @@ public sealed class GameItem : ReactiveObject
     /// Filtering thousands of rows per keystroke must not re-lowercase.</summary>
     private string? _searchHay;
     public string SearchHay => _searchHay ??=
-        (Title + "\n" + ContentId + "\n" + FamilyKey + "\n" + System.IO.Path.GetFileName(Path)).ToLowerInvariant();
+        (Title + "\n" + ContentId + "\n" + FamilyKey + "\n" + DisplayFileName + "\n" +
+         System.IO.Path.GetFileName(PhysicalPath) + "\n" + ArchiveEntryKey).ToLowerInvariant();
     // Shape language: cards always rectangular; only the PS5 cover image is round.
     public CornerRadius CardRadius { get; init; }
-    public CornerRadius ImageRadius { get; init; }
+
+    private CornerRadius _imageRadius;
+    public CornerRadius ImageRadius { get => _imageRadius; set => this.RaiseAndSetIfChanged(ref _imageRadius, value); }
 
     private bool _isSelected;
     public bool IsSelected { get => _isSelected; set => this.RaiseAndSetIfChanged(ref _isSelected, value); }
@@ -64,8 +154,16 @@ public sealed class QueueItem : ReactiveObject
     public string State
     {
         get => _state;
-        set { this.RaiseAndSetIfChanged(ref _state, value); this.RaisePropertyChanged(nameof(CanPause)); this.RaisePropertyChanged(nameof(CanResend)); }
+        set
+        {
+            this.RaiseAndSetIfChanged(ref _state, value);
+            this.RaisePropertyChanged(nameof(CanPause));
+            this.RaisePropertyChanged(nameof(CanResend));
+            this.RaisePropertyChanged(nameof(IsArchivePrep));
+        }
     }
+
+    public bool IsArchivePrep => State is "preparing" or "extracting";
 
     private double _percent;
     public double Percent { get => _percent; set => this.RaiseAndSetIfChanged(ref _percent, value); }

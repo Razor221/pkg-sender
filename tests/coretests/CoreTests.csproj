@@ -14,4 +14,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\LoopDPI.Core\LoopDPI.Core.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <None Include="Fixtures\**\*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

@@ -51,8 +51,168 @@ public sealed class RangeFileServer : IDisposable
     private readonly ConcurrentDictionary<string, IRangeSource> _sources = new();
     private readonly long _singleSize;
     private CancellationTokenSource? _cts;
+    private sealed class IdStats
+    {
+        public long Served;
+        public long MaxEnd = -1;
+        public int Active;
+        private readonly object _intervalLock = new();
+        private readonly List<(long Start, long End)> _intervals = new(); // sorted, disjoint, half-open [Start, End)
+
+        public void RecordWritten(long startOffset, int count)
+        {
+            if (count <= 0)
+                return;
+            Interlocked.Add(ref Served, count);
+            long endExcl = startOffset + count;
+            AddInterval(startOffset, endExcl);
+            UpdateMaxEnd(endExcl - 1);
+        }
+
+        private void UpdateMaxEnd(long endIncl)
+        {
+            long cur = Volatile.Read(ref MaxEnd);
+            while (endIncl > cur)
+            {
+                long prev = Interlocked.CompareExchange(ref MaxEnd, endIncl, cur);
+                if (prev == cur)
+                    break;
+                cur = prev;
+            }
+        }
+
+        public void AddInterval(long start, long end)
+        {
+            if (end <= start)
+                return;
+            lock (_intervalLock)
+            {
+                int n = _intervals.Count;
+                if (n == 0)
+                {
+                    _intervals.Add((start, end));
+                    return;
+                }
+
+                // O(1) fast path for sequential writes extending the final interval.
+                var last = _intervals[n - 1];
+                if (start >= last.Start && start <= last.End)
+                {
+                    if (end > last.End)
+                        _intervals[n - 1] = (last.Start, end);
+                    return;
+                }
+                if (start > last.End)
+                {
+                    _intervals.Add((start, end));
+                    return;
+                }
+
+                // General sorted insert + merge.
+                int i = 0;
+                while (i < n && _intervals[i].End < start)
+                    i++;
+                long mergedStart = start;
+                long mergedEnd = end;
+                int removeStart = i;
+                while (i < n && _intervals[i].Start <= mergedEnd)
+                {
+                    if (_intervals[i].Start < mergedStart)
+                        mergedStart = _intervals[i].Start;
+                    if (_intervals[i].End > mergedEnd)
+                        mergedEnd = _intervals[i].End;
+                    i++;
+                }
+                if (i == removeStart)
+                {
+                    _intervals.Insert(removeStart, (mergedStart, mergedEnd));
+                }
+                else
+                {
+                    _intervals[removeStart] = (mergedStart, mergedEnd);
+                    int extra = i - removeStart - 1;
+                    if (extra > 0)
+                        _intervals.RemoveRange(removeStart + 1, extra);
+                }
+            }
+        }
+
+        public void SnapshotIntervals(long baseOffset, List<(long Start, long End)> dest)
+        {
+            lock (_intervalLock)
+            {
+                foreach (var iv in _intervals)
+                    dest.Add((baseOffset + iv.Start, baseOffset + iv.End));
+            }
+        }
+
+        public void MergeIntervals(IEnumerable<(long Start, long End)> intervals)
+        {
+            foreach (var (s, e) in intervals)
+            {
+                if (e <= s)
+                    continue;
+                AddInterval(s, e);
+                UpdateMaxEnd(e - 1);
+            }
+        }
+
+        public void Reset(bool preserveIntervals = false)
+        {
+            Interlocked.Exchange(ref Served, 0);
+            if (!preserveIntervals)
+            {
+                Interlocked.Exchange(ref MaxEnd, -1);
+                lock (_intervalLock)
+                    _intervals.Clear();
+            }
+        }
+    }
+
+    private static List<(long Start, long End)> MergeNormalizedIntervals(List<(long Start, long End)> raw, long? clipMax = null)
+    {
+        var result = new List<(long Start, long End)>();
+        if (raw.Count == 0)
+            return result;
+
+        raw.Sort((a, b) =>
+        {
+            int c = a.Start.CompareTo(b.Start);
+            return c != 0 ? c : a.End.CompareTo(b.End);
+        });
+
+        foreach (var iv in raw)
+        {
+            long s = Math.Max(0, iv.Start);
+            long e = clipMax.HasValue ? Math.Min(clipMax.Value, iv.End) : iv.End;
+            if (e <= s)
+                continue;
+            if (result.Count == 0 || s > result[^1].End)
+                result.Add((s, e));
+            else if (e > result[^1].End)
+                result[^1] = (result[^1].Start, e);
+        }
+        return result;
+    }
+
+    private List<(long Start, long End)> CollectMergedIntervals(string id, long? clipMax = null)
+    {
+        var raw = new List<(long Start, long End)>();
+        if (_idStats.TryGetValue(id, out var st))
+            st.SnapshotIntervals(0, raw);
+        if (_pieces.TryGetValue(id, out var list))
+        {
+            foreach (var p in list)
+            {
+                if (_idStats.TryGetValue(p.PieceId, out var pst))
+                    pst.SnapshotIntervals(p.BaseOffset, raw);
+            }
+        }
+        return MergeNormalizedIntervals(raw, clipMax);
+    }
+
     private long _served;
-    private readonly ConcurrentDictionary<string, long> _servedById = new();
+    private readonly ConcurrentDictionary<string, IdStats> _idStats = new();
     private readonly ConcurrentDictionary<string, byte> _revoked = new();
     private readonly ConcurrentDictionary<string, byte[]> _icons = new();
 
@@ -61,36 +221,146 @@ public sealed class RangeFileServer : IDisposable
     /// <summary>Bytes served for one registered id (per-file progress).</summary>
     public long ServedFor(string id)
     {
-        long v = _servedById.TryGetValue(id, out var x) ? x : 0;
+        long v = _idStats.TryGetValue(id, out var st) ? Interlocked.Read(ref st.Served) : 0;
         if (_pieces.TryGetValue(id, out var list))
             foreach (var p in list)
-                if (_servedById.TryGetValue(p, out var y))
-                    v += y;
+                if (_idStats.TryGetValue(p.PieceId, out var pst))
+                    v += Interlocked.Read(ref pst.Served);
         return v;
     }
+    /// <summary>Highest absolute byte offset successfully written for id (or -1 if none).</summary>
+    public long MaxEndOffsetServed(string id)
+    {
+        long max = _idStats.TryGetValue(id, out var st) ? Volatile.Read(ref st.MaxEnd) : -1;
+        if (_pieces.TryGetValue(id, out var list))
+        {
+            foreach (var p in list)
+            {
+                if (_idStats.TryGetValue(p.PieceId, out var pst))
+                {
+                    long pm = Volatile.Read(ref pst.MaxEnd);
+                    if (pm >= 0)
+                    {
+                        long absEnd = p.BaseOffset + pm;
+                        if (absEnd > max)
+                            max = absEnd;
+                    }
+                }
+            }
+        }
+        return max;
+    }
+    /// <summary>Active in-flight GET requests for id (including any registered pieces).</summary>
+    public int ActiveRequestsFor(string id)
+    {
+        int active = _idStats.TryGetValue(id, out var st) ? Volatile.Read(ref st.Active) : 0;
+        if (_pieces.TryGetValue(id, out var list))
+            foreach (var p in list)
+                if (_idStats.TryGetValue(p.PieceId, out var pst))
+                    active += Volatile.Read(ref pst.Active);
+        return active;
+    }
+    /// <summary>Snapshot of merged half-open [Start, End) byte intervals served for id (including pieces).</summary>
+    public IReadOnlyList<(long Start, long End)> GetServedIntervals(string id) =>
+        CollectMergedIntervals(id);
+
+    /// <summary>Total unique bytes covered across merged intervals for id (including pieces).</summary>
+    public long UniqueBytesServedFor(string id)
+    {
+        long total = 0;
+        foreach (var iv in CollectMergedIntervals(id))
+            total += iv.End - iv.Start;
+        return total;
+    }
+
+    /// <summary>Restore previously recorded byte intervals onto id (e.g. across ResumeRow).</summary>
+    public void RestoreServedIntervals(string id, IEnumerable<(long Start, long End)> intervals)
+    {
+        if (intervals == null)
+            return;
+        var st = _idStats.GetOrAdd(id, _ => new IdStats());
+        st.MergeIntervals(intervals);
+    }
+
     /// <summary>
-    /// Stop serving one id (404 from now on). The console's in-flight
-    /// download of it errors out instead of continuing silently.
+    /// Safe completion check for async console downloads (incl. live-streamed archives):
+    /// requires no active sockets, tail byte covered, and merged [start, end) intervals
+    /// covering [0, expectedSize) with at most bounded CNT alignment padding slack.
+    /// </summary>
+    public bool IsTransferComplete(string id, long expectedSize)
+    {
+        if (expectedSize <= 0)
+            return ActiveRequestsFor(id) == 0;
+        if (ActiveRequestsFor(id) != 0)
+            return false;
+
+        var merged = CollectMergedIntervals(id, clipMax: expectedSize);
+        if (merged.Count == 0)
+            return false;
+
+        // Tail must reach expectedSize - 1 (i.e. exclusive end == expectedSize).
+        if (merged[^1].End < expectedSize)
+            return false;
+
+        // Tolerate bounded PS4 CNT header alignment padding without allowing large middle gaps.
+        long maxTotalSlack = Math.Min(2L * 1024 * 1024, expectedSize / 20);
+        long maxSingleGap = Math.Min(1L * 1024 * 1024, expectedSize / 20);
+
+        long totalUncovered = merged[0].Start;
+        if (totalUncovered > maxSingleGap)
+            return false;
+
+        for (int i = 1; i < merged.Count; i++)
+        {
+            long gap = merged[i].Start - merged[i - 1].End;
+            if (gap > maxSingleGap)
+                return false;
+            totalUncovered += gap;
+            if (totalUncovered > maxTotalSlack)
+                return false;
+        }
+
+        return totalUncovered <= maxTotalSlack;
+    }
+    /// <summary>
+    /// Stop serving one id (404 from now on). Does NOT dispose or remove any
+    /// registered IRangeSource so pause/resume keeps live streams intact.
     /// </summary>
     public void Revoke(string id)
     {
         _revoked[id] = 0;
         if (_pieces.TryGetValue(id, out var list))
-            foreach (var p in list) _revoked[p] = 0;
+            foreach (var p in list) _revoked[p.PieceId] = 0;
     }
     /// <summary>Serve the id again (undo Revoke, e.g. for resume).</summary>
     public void Unrevoke(string id)
     {
         _revoked.TryRemove(id, out _);
         if (_pieces.TryGetValue(id, out var list))
-            foreach (var p in list) _revoked.TryRemove(p, out _);
+            foreach (var p in list) _revoked.TryRemove(p.PieceId, out _);
     }
-    /// <summary>Zero the per-file served counter (fresh push of the same id).</summary>
+    /// <summary>Zero the per-file served counters (fresh push of the same id).</summary>
     public void ResetServed(string id)
     {
-        _servedById[id] = 0;
+        if (_idStats.TryGetValue(id, out var st))
+            st.Reset(preserveIntervals: false);
         if (_pieces.TryGetValue(id, out var list))
-            foreach (var p in list) _servedById[p] = 0;
+            foreach (var p in list)
+                if (_idStats.TryGetValue(p.PieceId, out var pst))
+                    pst.Reset(preserveIntervals: false);
+    }
+    /// <summary>Zero per-file raw counters while optionally preserving merged byte-interval coverage.</summary>
+    public void ResetServed(string id, bool preserveCoverage)
+    {
+        if (!preserveCoverage)
+        {
+            ResetServed(id);
+            return;
+        }
+        var snapshot = CollectMergedIntervals(id);
+        ResetServed(id);
+        if (snapshot.Count > 0)
+            RestoreServedIntervals(id, snapshot);
     }
     /// <summary>
     /// Per-write copy buffer. 256KB default: 16 parallel receiver segments
@@ -116,6 +386,12 @@ public sealed class RangeFileServer : IDisposable
     public long FileSize => _singleSize;
     public string UrlFor(string host) => $"http://{host}:{Port}/pkg";
     public string UrlFor(string host, string id) => $"http://{host}:{Port}/pkg/{Uri.EscapeDataString(id)}";
+    /// <summary>Clean .pkg URL for PS4 RPI / nexHEN compatibility.</summary>
+    public string UrlForPkg(string host, string id)
+    {
+        string suffix = id.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase) ? "" : ".pkg";
+        return $"http://{host}:{Port}/pkg/{Uri.EscapeDataString(id)}{suffix}";
+    }
     /// <summary>Serve one game's in-memory cover PNG to the console installer UI.</summary>
     public void RegisterIcon(string id, byte[] png) => _icons[id] = png;
     public string IconUrlFor(string host, string id) => $"http://{host}:{Port}/icon/{Uri.EscapeDataString(id)}";
@@ -129,6 +405,7 @@ public sealed class RangeFileServer : IDisposable
     /// <summary>Serve id from a seekable source instead of a file (direct mode).</summary>
     public void RegisterSource(string id, IRangeSource source) => _sources[id] = source;
     public void UnregisterSource(string id) => _sources.TryRemove(id, out _);
+    public bool TryGetSource(string id, out IRangeSource? source) => _sources.TryGetValue(id, out source);
     /// <summary>Piece id for the i-th split of a multi-piece manifest.</summary>
     public static string PieceId(string id, int i) => $"{id}.p{i}";
     public string ManifestUrlFor(string host, string id) =>
@@ -136,7 +413,7 @@ public sealed class RangeFileServer : IDisposable
     /// <summary>Optional sink for every HTTP request line (diagnostics).</summary>
     public Action<string>? RequestLog { get; set; }
 
-    private readonly ConcurrentDictionary<string, List<string>> _pieces = new();
+    private readonly ConcurrentDictionary<string, List<(string PieceId, long BaseOffset)>> _pieces = new();
 
     /// <summary>
     /// Split one file into count parallel pieces for BGFT (multi-connection
@@ -148,14 +425,37 @@ public sealed class RangeFileServer : IDisposable
         UnregisterPieces(id);
         count = Math.Clamp(count, 1, 16);
         long size = new FileInfo(path).Length;
-        var list = new List<string>(count);
+        var list = new List<(string, long)>(count);
         for (int i = 0; i < count; i++)
         {
             long start = size * i / count;
             long end = size * (i + 1) / count;
             string pid = PieceId(id, i);
             _sources[pid] = new SliceSource(path, start, end - start);
-            list.Add(pid);
+            list.Add((pid, start));
+        }
+        _pieces[id] = list;
+    }
+
+    /// <summary>
+    /// Split one <see cref="IRangeSource"/> into count parallel pieces for BGFT
+    /// without requiring a physical filesystem path (e.g. Store ZIP or opt-in cache).
+    /// </summary>
+    public void RegisterPieces(string id, IRangeSource source, int count)
+    {
+        if (source == null)
+            throw new ArgumentNullException(nameof(source));
+        UnregisterPieces(id);
+        count = Math.Clamp(count, 1, 16);
+        long size = source.Length;
+        var list = new List<(string, long)>(count);
+        for (int i = 0; i < count; i++)
+        {
+            long start = size * i / count;
+            long end = size * (i + 1) / count;
+            string pid = PieceId(id, i);
+            _sources[pid] = new RangeSliceSource(source, start, end - start);
+            list.Add((pid, start));
         }
         _pieces[id] = list;
     }
@@ -164,7 +464,7 @@ public sealed class RangeFileServer : IDisposable
     public void UnregisterPieces(string id)
     {
         if (_pieces.TryRemove(id, out var list))
-            foreach (var p in list) _sources.TryRemove(p, out _);
+            foreach (var p in list) _sources.TryRemove(p.PieceId, out _);
     }
 
     private sealed class SliceSource : IRangeSource
@@ -178,7 +478,78 @@ public sealed class RangeFileServer : IDisposable
             Length = length;
         }
         public long Length { get; }
-        public Stream OpenAt(long offset) => OpenFileAt(_path, _base + offset);
+        public Stream OpenAt(long offset) => new LimitReadStream(OpenFileAt(_path, _base + offset), Math.Max(0, Length - offset));
+    }
+
+    private sealed class RangeSliceSource : IRangeSource
+    {
+        private readonly IRangeSource _inner;
+        private readonly long _base;
+        public RangeSliceSource(IRangeSource inner, long offset, long length)
+        {
+            _inner = inner;
+            _base = offset;
+            Length = length;
+        }
+        public long Length { get; }
+        public Stream OpenAt(long offset) => new LimitReadStream(_inner.OpenAt(_base + offset), Math.Max(0, Length - offset));
+    }
+
+    private sealed class LimitReadStream : Stream
+    {
+        private readonly Stream _inner;
+        private long _remaining;
+        private bool _disposed;
+
+        public LimitReadStream(Stream inner, long maxBytes)
+        {
+            _inner = inner;
+            _remaining = maxBytes;
+        }
+
+        public override bool CanRead => !_disposed;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_disposed || _remaining <= 0)
+                return 0;
+            int want = (int)Math.Min(count, _remaining);
+            int got = _inner.Read(buffer, offset, want);
+            _remaining -= got;
+            return got;
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_disposed || _remaining <= 0)
+                return 0;
+            int want = (int)Math.Min(buffer.Length, _remaining);
+            int got = await _inner.ReadAsync(buffer[..want], cancellationToken);
+            _remaining -= got;
+            return got;
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (!_disposed)
+            {
+                _disposed = true;
+                if (disposing)
+                {
+                    try { _inner.Dispose(); } catch { }
+                }
+            }
+            base.Dispose(disposing);
+        }
     }
 
     public void Start()
@@ -188,9 +559,18 @@ public sealed class RangeFileServer : IDisposable
         Task.Run(() => AcceptLoop(_cts.Token));
     }
 
-    /// <summary>Total bytes across all registered files and sources (queue progress).</summary>
+    /// <summary>Total bytes across all registered files and sources (queue progress),
+    /// excluding piece slices whose parent id is already registered.</summary>
     public long TotalBytes()
     {
+        var pieceIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var kv in _pieces)
+        {
+            if (_files.ContainsKey(kv.Key) || _sources.ContainsKey(kv.Key))
+                foreach (var p in kv.Value)
+                    pieceIds.Add(p.PieceId);
+        }
+
         long total = 0;
         foreach (var f in _files.Values)
         {
@@ -202,11 +582,13 @@ public sealed class RangeFileServer : IDisposable
             {
             }
         }
-        foreach (var s in _sources.Values)
+        foreach (var kv in _sources)
         {
+            if (pieceIds.Contains(kv.Key))
+                continue;
             try
             {
-                total += s.Length;
+                total += kv.Value.Length;
             }
             catch
             {
@@ -385,7 +767,6 @@ public sealed class RangeFileServer : IDisposable
                     await WriteRaw(ns, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n" + connOut + "not found", ct);
                     return;
                 }
-                FileRequested?.Invoke(iconId);
                 Log($"icon 200 ({iconId}, {png.Length} bytes)");
                 await WriteRaw(ns, $"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {png.Length}\r\nAccept-Ranges: bytes\r\n" + connOut + "", ct);
                 if (!isHead)
@@ -437,6 +818,23 @@ public sealed class RangeFileServer : IDisposable
                     src = s;
                 else if (_files.TryGetValue(id, out var p) && File.Exists(p))
                     path = p;
+                else if (id.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase))
+                {
+                    string stripped = id[..^4];
+                    if (!_revoked.ContainsKey(stripped))
+                    {
+                        if (_sources.TryGetValue(stripped, out var s2))
+                        {
+                            src = s2;
+                            id = stripped;
+                        }
+                        else if (_files.TryGetValue(stripped, out var p2) && File.Exists(p2))
+                        {
+                            path = p2;
+                            id = stripped;
+                        }
+                    }
+                }
             }
             if (src == null && path == null)
             {
@@ -444,7 +842,6 @@ public sealed class RangeFileServer : IDisposable
                 await WriteRaw(ns, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n" + connOut + "not found", ct);
                 return;
             }
-            FileRequested?.Invoke(id);
 
             long size;
             try
@@ -472,6 +869,11 @@ public sealed class RangeFileServer : IDisposable
                 var parts = range.Split('-');
                 if (parts.Length != 2)
                     continue;
+                if (size == 0)
+                {
+                    unsatisfiable = true;
+                    break;
+                }
                 if (parts[0].Length == 0)
                 {
                     // Suffix: last N bytes.
@@ -480,6 +882,11 @@ public sealed class RangeFileServer : IDisposable
                         start = Math.Max(0, size - suffix);
                         end = size - 1;
                         partial = true;
+                    }
+                    else
+                    {
+                        unsatisfiable = true;
+                        break;
                     }
                 }
                 else if (long.TryParse(parts[0], out var s))
@@ -509,7 +916,6 @@ public sealed class RangeFileServer : IDisposable
             }
 
             long length = end - start + 1;
-            Log(partial ? $"pkg 206 {start}-{end}/{size}" : $"pkg 200 {size}");
             var h = new StringBuilder();
             h.Append(partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
             if (partial)
@@ -517,38 +923,92 @@ public sealed class RangeFileServer : IDisposable
             h.Append("Content-Type: application/octet-stream\r\n");
             h.Append($"Content-Length: {length}\r\n");
             h.Append("Accept-Ranges: bytes\r\n" + connOut + "");
-            await WriteRaw(ns, h.ToString(), ct);
 
             if (isHead)
+            {
+                Log(partial ? $"pkg HEAD 206 {start}-{end}/{size}" : $"pkg HEAD 200 {size}");
+                await WriteRaw(ns, h.ToString(), ct);
                 return; // headers only, no body
+            }
 
+            FileRequested?.Invoke(id);
+
+            var idStats = _idStats.GetOrAdd(id, _ => new IdStats());
+            Interlocked.Increment(ref idStats.Active);
+            bool bodyComplete = false;
             try
             {
-                using Stream fs = src != null ? src.OpenAt(start) : OpenFileAt(path!, start);
-                int bs = Math.Clamp(CopyBufferSize, 64 * 1024, 4 * 1024 * 1024);
-                var buf = new byte[bs];
-                while (length > 0 && !ct.IsCancellationRequested)
+                Stream fs;
+                try
                 {
-                    int want = (int)Math.Min(buf.Length, length);
-                    int got = await fs.ReadAsync(buf.AsMemory(0, want), ct);
-                    if (got == 0)
-                    {
-                        Log($"pkg EOF@{start + (end - start + 1 - length)}");
-                        break;
-                    }
-                    await ns.WriteAsync(buf.AsMemory(0, got), ct);
-                    length -= got;
-                    Progress?.Invoke(Interlocked.Add(ref _served, got), size);
-                    _servedById.AddOrUpdate(id, got, (_, v) => v + got);
+                    fs = src != null ? src.OpenAt(start) : OpenFileAt(path!, start);
                 }
-                Log($"pkg sent@{start} bytes={end - start + 1 - length}");
-                if (length > 0)
-                    Log($"pkg short@{start} left={length}");
+                catch (StreamingBackpressureException ex)
+                {
+                    Log($"pkg 503@{start} retry-after={ex.RetryAfterSeconds} {ex.Message}");
+                    await WriteRaw(ns, $"HTTP/1.1 503 Service Unavailable\r\nRetry-After: {ex.RetryAfterSeconds}\r\nContent-Length: 19\r\nConnection: close\r\n\r\nservice unavailable", ct);
+                    return;
+                }
+                catch (FileNotFoundException)
+                {
+                    Log("pkg 404 (open)");
+                    await WriteRaw(ns, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n" + connOut + "not found", ct);
+                    return;
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    Log($"pkg OPEN-ERR@{start} {ex.GetType().Name}: {ex.Message}");
+                    await WriteRaw(ns, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 19\r\nConnection: close\r\n\r\nservice unavailable", ct);
+                    return;
+                }
+
+                using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                using (fs)
+                {
+                    Log(partial ? $"pkg 206 {start}-{end}/{size}" : $"pkg 200 {size}");
+                    if (!await WriteRaw(ns, h.ToString(), reqCts.Token))
+                        return;
+
+                    int bs = Math.Clamp(CopyBufferSize, 64 * 1024, 4 * 1024 * 1024);
+                    var buf = new byte[bs];
+                    long curOffset = start;
+                    while (length > 0 && !reqCts.IsCancellationRequested)
+                    {
+                        int want = (int)Math.Min(buf.Length, length);
+                        int got = await ReadWithDisconnectWatchAsync(fs, buf.AsMemory(0, want), cl.Client, reqCts);
+                        if (got == 0)
+                        {
+                            Log($"pkg EOF@{curOffset}");
+                            break;
+                        }
+                        await ns.WriteAsync(buf.AsMemory(0, got), reqCts.Token);
+                        idStats.RecordWritten(curOffset, got);
+                        curOffset += got;
+                        length -= got;
+                        Progress?.Invoke(Interlocked.Add(ref _served, got), size);
+                    }
+                    bodyComplete = length == 0;
+                    Log($"pkg sent@{start} bytes={end - start + 1 - length}");
+                    if (length > 0)
+                        Log($"pkg short@{start} left={length}");
+                }
             }
             catch (Exception ex)
             {
+                bodyComplete = false;
                 Log($"pkg ERR@{start} {ex.GetType().Name}: {ex.Message}");
             }
+            finally
+            {
+                Interlocked.Decrement(ref idStats.Active);
+            }
+            // Never keep a framed HTTP/1.1 socket alive after a short EOF or mid-body error.
+            if (!bodyComplete)
+                return;
             // Same socket, next request: the console pipelines 16MB
             // chunks over keep-alive connections instead of reconnecting.
             if (wantKeep && handled++ < 200)
@@ -571,15 +1031,62 @@ public sealed class RangeFileServer : IDisposable
         return sb.ToString();
     }
 
-    private static async Task WriteRaw(NetworkStream ns, string s, CancellationToken ct)
+    private static bool IsSocketDisconnected(Socket sock)
+    {
+        try
+        {
+            if (!sock.Connected)
+                return true;
+            if (sock.Poll(0, SelectMode.SelectError))
+                return true;
+            return sock.Poll(0, SelectMode.SelectRead) && sock.Available == 0;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static async ValueTask<int> ReadWithDisconnectWatchAsync(
+        Stream fs,
+        Memory<byte> buffer,
+        Socket socket,
+        CancellationTokenSource reqCts)
+    {
+        var readVt = fs.ReadAsync(buffer, reqCts.Token);
+        if (readVt.IsCompletedSuccessfully)
+            return readVt.Result;
+
+        Task<int> readTask = readVt.AsTask();
+        while (true)
+        {
+            try
+            {
+                return await readTask.WaitAsync(TimeSpan.FromSeconds(1), reqCts.Token).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                if (IsSocketDisconnected(socket))
+                {
+                    try { reqCts.Cancel(); } catch { }
+                    try { await readTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false); } catch { }
+                    throw new IOException("Client disconnected.");
+                }
+            }
+        }
+    }
+
+    private static async Task<bool> WriteRaw(NetworkStream ns, string s, CancellationToken ct)
     {
         try
         {
             var b = Encoding.ASCII.GetBytes(s);
             await ns.WriteAsync(b, ct);
+            return true;
         }
         catch
         {
+            return false;
         }
     }
 

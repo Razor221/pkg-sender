@@ -1,0 +1,51 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="PkgSender.Views.ArchivePickerDialog"
+        Title="Select PKG files from archive" Width="560" Height="490"
+        MinWidth="460" MinHeight="360" ShowInTaskbar="False"
+        Foreground="#F4F4F5" Background="{StaticResource WindowBgBrush}"
+        FontFamily="Segoe UI Variable Text, Segoe UI, Inter"
+        WindowStartupLocation="CenterOwner">
+  <Border Margin="16" Background="{StaticResource PanelBrush}" BorderBrush="#17FFFFFF"
+          BorderThickness="1" CornerRadius="18" Padding="18,16" BoxShadow="0 22 60 0 #66000000">
+    <Grid RowDefinitions="Auto,Auto,*,Auto">
+      <StackPanel Grid.Row="0" Spacing="2" Margin="2,0,0,10">
+        <TextBlock Name="ArchiveTitleText" Text="Select PKG files" FontSize="16.5" FontWeight="Bold"
+                   Foreground="#F4F4F5" TextTrimming="CharacterEllipsis"/>
+        <TextBlock Name="SubtitleText" FontSize="11.5" Foreground="#A1A1AA"/>
+      </StackPanel>
+      <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="6" Margin="2,0,0,8">
+        <Button Name="BtnSelectAll" Content="Select all" Classes="ghost small" Padding="10,3" MinHeight="26"/>
+        <Button Name="BtnSelectNone" Content="Select none" Classes="ghost small" Padding="10,3" MinHeight="26"/>
+      </StackPanel>
+      <Border Grid.Row="2" Background="#131316" BorderBrush="#17FFFFFF" BorderThickness="1" CornerRadius="12" Padding="6">
+        <ListBox Name="EntryList" ItemsSource="{Binding Choices}" Background="Transparent" BorderThickness="0">
+          <ListBox.ItemTemplate>
+            <DataTemplate>
+              <Border Background="#28282C" BorderBrush="#14FFFFFF" BorderThickness="1" CornerRadius="10" Padding="9,7" Margin="3">
+                <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay}">
+                  <Grid ColumnDefinitions="*,Auto" Margin="6,0,0,0">
+                    <StackPanel Grid.Column="0" Spacing="1">
+                      <TextBlock Text="{Binding Title}" FontWeight="SemiBold" FontSize="12.5"
+                                 Foreground="#F4F4F5" TextTrimming="CharacterEllipsis"/>
+                      <TextBlock Text="{Binding Meta}" FontSize="10.5" Foreground="#E4E4E7"
+                                 TextTrimming="CharacterEllipsis"/>
+                      <TextBlock Text="{Binding EntryKey}" FontSize="10" Foreground="#71717A"
+                                 TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                    <TextBlock Grid.Column="1" Text="{Binding SizeText}" FontSize="11" Foreground="#A1A1AA"
+                               VerticalAlignment="Center" Margin="12,0,2,0"/>
+                  </Grid>
+                </CheckBox>
+              </Border>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+      </Border>
+      <StackPanel Grid.Row="3" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" Margin="0,12,0,0">
+        <Button Content="Cancel" Name="BtnCancel" Classes="ghost" MinWidth="96"/>
+        <Button Content="Queue selected" Name="BtnOk" MinWidth="144" FontWeight="Bold"/>
+      </StackPanel>
+    </Grid>
+  </Border>
+</Window>

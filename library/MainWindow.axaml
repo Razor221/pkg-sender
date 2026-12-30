@@ -8,5 +8,5 @@
         Background="{StaticResource WindowBgBrush}"
         Foreground="#F4F4F5"
         FontFamily="Segoe UI Variable Text, Segoe UI, Inter">
-    <views:LibraryView/>
+    <views:LibraryView Name="MainLibraryView"/>
 </Window>

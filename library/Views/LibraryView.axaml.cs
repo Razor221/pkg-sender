@@ -37,6 +37,400 @@ public partial class LibraryView : UserControl
     // changed file (new size) -> new URL (no stale bytes/icons).
     // _pathIds stays stable within one session too (needed for Resume).
     private readonly Dictionary<string, string> _pathIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, GameItem> _idGames = new(StringComparer.OrdinalIgnoreCase);
+    // Session-only archive state: passwords never touch disk; active leases live until
+    // IsTransferComplete, explicit cancel/remove, unrecoverable error, or window close.
+    private static readonly StringComparison PathComparison =
+        OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+    private readonly ArchivePasswordStore _passwords = new();
+    private ArchiveCacheManager? _cacheManager;
+    private readonly List<ArchiveCacheManager> _retiredCacheManagers = new();
+    private readonly Dictionary<string, ArchiveSourceLease> _activeArchiveLeases = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<QueueItem, CancellationTokenSource> _prepCts = new();
+    private readonly Dictionary<string, LazyCatalogArchiveSource> _catalogArchiveSources = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<QueueItem> _resumePreserveCoverage = new();
+    private readonly HashSet<QueueItem> _solidArchiveRows = new();
+    private int _cleanupStarted;
+
+    private static string NormalizePathKey(string path)
+    {
+        try { return Path.GetFullPath(path); }
+        catch { return path; }
+    }
+
+    private static void DisposeInBackground(params IDisposable?[] items)
+    {
+        bool any = false;
+        foreach (var d in items)
+            if (d != null) { any = true; break; }
+        if (!any)
+            return;
+        _ = Task.Run(() =>
+        {
+            foreach (var d in items)
+            {
+                if (d == null) continue;
+                try { d.Dispose(); } catch { }
+            }
+        });
+    }
+
+    private ArchiveCacheManager EnsureCacheManager(AppSettings settings)
+    {
+        string targetDir = Path.GetFullPath(settings.GetEffectiveTempDir());
+        ArchiveCacheManager? oldToRetire = null;
+        ArchiveCacheManager current;
+        lock (_runLock)
+        {
+            _retiredCacheManagers.RemoveAll(m => m.ActiveSlotCount == 0);
+            if (_cacheManager != null && string.Equals(_cacheManager.TempDirectory, targetDir, PathComparison))
+                return _cacheManager;
+            oldToRetire = _cacheManager;
+            if (oldToRetire != null)
+                _retiredCacheManagers.Add(oldToRetire);
+            _cacheManager = current = new ArchiveCacheManager(targetDir);
+        }
+        if (oldToRetire != null)
+            _ = Task.Run(() => { try { oldToRetire.Retire(); } catch { } });
+        return current;
+    }
+
+    private void ClearArchiveCache(string targetDir)
+    {
+        List<ArchiveCacheManager> managers;
+        lock (_runLock)
+        {
+            _retiredCacheManagers.RemoveAll(m => m.ActiveSlotCount == 0);
+            managers = new List<ArchiveCacheManager>(_retiredCacheManagers.Count + 1);
+            if (_cacheManager != null)
+                managers.Add(_cacheManager);
+            managers.AddRange(_retiredCacheManagers);
+        }
+
+        var activeFiles = new HashSet<string>(PathComparer);
+        foreach (var mgr in managers)
+        {
+            try { mgr.PruneUnreferenced(); } catch { }
+            try
+            {
+                foreach (var f in mgr.GetActiveTempFiles())
+                    if (!string.IsNullOrWhiteSpace(f))
+                        activeFiles.Add(NormalizePathKey(f));
+            }
+            catch { }
+        }
+        ArchiveCacheManager.CleanupOrphans(targetDir, activeFiles);
+    }
+
+    private void ReleaseArchiveLease(string id, bool force = false)
+    {
+        if (!force && _server != null && _server.ActiveRequestsFor(id) > 0)
+            return;
+
+        ArchiveSourceLease? toDispose = null;
+        LazyCatalogArchiveSource? lazyToDispose = null;
+        lock (_runLock)
+        {
+            if (_activeIds.Values.Contains(id))
+                return;
+            if (_activeArchiveLeases.Remove(id, out var lease))
+                toDispose = lease;
+            if (_catalogArchiveSources.Remove(id, out var lazy))
+                lazyToDispose = lazy;
+        }
+        if (toDispose != null || lazyToDispose != null)
+        {
+            _server?.UnregisterPieces(id);
+            _server?.UnregisterSource(id);
+            DisposeInBackground(toDispose, lazyToDispose);
+        }
+    }
+
+    private void PruneCatalogArchiveSources(HashSet<string>? keepIds)
+    {
+        var removed = new List<(string Id, LazyCatalogArchiveSource Source, bool KeepServerSource)>();
+        lock (_runLock)
+        {
+            foreach (var kv in _catalogArchiveSources.ToList())
+            {
+                if (keepIds != null && keepIds.Contains(kv.Key))
+                    continue;
+                if (_activeIds.Values.Contains(kv.Key))
+                    continue;
+                if (_server != null && _server.ActiveRequestsFor(kv.Key) > 0)
+                    continue;
+                _catalogArchiveSources.Remove(kv.Key);
+                removed.Add((kv.Key, kv.Value, _activeArchiveLeases.ContainsKey(kv.Key)));
+            }
+        }
+        if (removed.Count == 0)
+            return;
+        var toDispose = new IDisposable[removed.Count];
+        for (int i = 0; i < removed.Count; i++)
+        {
+            var (id, src, keepServerSource) = removed[i];
+            if (!keepServerSource)
+                _server?.UnregisterSource(id);
+            toDispose[i] = src;
+        }
+        DisposeInBackground(toDispose);
+    }
+
+    private void EvictIdleCatalogSources()
+    {
+        List<(string Id, LazyCatalogArchiveSource Source)> snap;
+        lock (_runLock)
+        {
+            if (_catalogArchiveSources.Count == 0)
+                return;
+            snap = _catalogArchiveSources.Select(kv => (kv.Key, kv.Value)).ToList();
+        }
+        DateTime now = DateTime.UtcNow;
+        List<IDisposable>? evicted = null;
+        foreach (var (id, src) in snap)
+        {
+            lock (_runLock)
+            {
+                if (_activeIds.Values.Contains(id))
+                    continue;
+            }
+            if (_server != null && _server.ActiveRequestsFor(id) > 0)
+                continue;
+            var lease = src.DetachIfIdle(now);
+            if (lease != null)
+                (evicted ??= new List<IDisposable>()).Add(lease);
+        }
+        if (evicted != null)
+            DisposeInBackground(evicted.ToArray());
+    }
+
+    public Task CleanupOnExitAsync()
+    {
+        if (Interlocked.Exchange(ref _cleanupStarted, 1) != 0)
+            return Task.CompletedTask;
+
+        try { _liveTimer.Stop(); } catch { }
+        try { _consoleTimer.Stop(); } catch { }
+        try { _searchTimer.Stop(); } catch { }
+        StopPcAnnounce();
+
+        RangeFileServer? serverToDispose;
+        List<CancellationTokenSource> ctsToCancel;
+        List<ArchiveSourceLease> leasesToDispose;
+        List<LazyCatalogArchiveSource> lazyToDispose;
+        List<ArchiveCacheManager> cachesToDispose;
+        lock (_runLock)
+        {
+            serverToDispose = _server;
+            _server = null;
+            ctsToCancel = _prepCts.Values.ToList();
+            _prepCts.Clear();
+            leasesToDispose = _activeArchiveLeases.Values.ToList();
+            _activeArchiveLeases.Clear();
+            lazyToDispose = _catalogArchiveSources.Values.ToList();
+            _catalogArchiveSources.Clear();
+            cachesToDispose = new List<ArchiveCacheManager>(_retiredCacheManagers.Count + 1);
+            if (_cacheManager != null)
+            {
+                cachesToDispose.Add(_cacheManager);
+                _cacheManager = null;
+            }
+            cachesToDispose.AddRange(_retiredCacheManagers);
+            _retiredCacheManagers.Clear();
+            _resumePreserveCoverage.Clear();
+            _solidArchiveRows.Clear();
+        }
+
+        _passwords.Clear();
+
+        return Task.Run(() =>
+        {
+            // Dispose HTTP server first so active sockets close before archive leases/cache tear down.
+            try { serverToDispose?.Dispose(); } catch { }
+            foreach (var cts in ctsToCancel)
+            {
+                try { cts.Cancel(); } catch { }
+                try { cts.Dispose(); } catch { }
+            }
+            foreach (var l in leasesToDispose)
+            {
+                try { l.Dispose(); } catch { }
+            }
+            foreach (var lz in lazyToDispose)
+            {
+                try { lz.Dispose(); } catch { }
+            }
+            foreach (var cache in cachesToDispose)
+            {
+                try { cache.Dispose(); } catch { }
+            }
+        });
+    }
+
+    public void CleanupOnExit() => _ = CleanupOnExitAsync();
+
+    /// <summary>Zero-handle lazy catalog source: opens nothing until the console actually pulls /pkg/{id}.</summary>
+    private sealed class LazyCatalogArchiveSource : IRangeSource, IDisposable
+    {
+        private static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(2);
+
+        private readonly ArchiveEntryRef _entry;
+        private readonly long _length;
+        private readonly string? _password;
+        private readonly Func<AppSettings> _settingsProvider;
+        private readonly Func<AppSettings, ArchiveCacheManager> _cacheProvider;
+        private readonly object _lock = new();
+        private ArchiveSourceLease? _inner;
+        private DateTime _lastAccessUtc = DateTime.UtcNow;
+        private int _activeStreamCount;
+        private bool _disposed;
+
+        public LazyCatalogArchiveSource(
+            ArchiveEntryRef entry,
+            long length,
+            string? password,
+            Func<AppSettings> settingsProvider,
+            Func<AppSettings, ArchiveCacheManager> cacheProvider)
+        {
+            _entry = entry;
+            _length = length;
+            _password = password;
+            _settingsProvider = settingsProvider;
+            _cacheProvider = cacheProvider;
+        }
+
+        public long Length => _length;
+
+        public Stream OpenAt(long offset)
+        {
+            ArchiveSourceLease? staleToDispose = null;
+            ArchiveSourceLease lease;
+            lock (_lock)
+            {
+                if (_disposed)
+                    throw new ObjectDisposedException(nameof(LazyCatalogArchiveSource));
+                if (_inner != null && _inner.StreamingSource?.Error != null)
+                {
+                    staleToDispose = _inner;
+                    _inner = null;
+                }
+                if (_inner == null)
+                {
+                    var settings = _settingsProvider();
+                    var cache = settings.ExtractArchiveToTemp ? _cacheProvider(settings) : null;
+                    _inner = ArchiveSourceFactory.Create(_entry, _length, settings, cache, _password);
+                }
+                _lastAccessUtc = DateTime.UtcNow;
+                lease = _inner;
+            }
+            if (staleToDispose != null)
+                DisposeInBackground(staleToDispose);
+
+            Stream innerStream = lease.Source.OpenAt(offset);
+            Interlocked.Increment(ref _activeStreamCount);
+            return new TrackedStream(innerStream, OnStreamDisposed);
+        }
+
+        private void OnStreamDisposed()
+        {
+            Interlocked.Decrement(ref _activeStreamCount);
+            lock (_lock)
+                _lastAccessUtc = DateTime.UtcNow;
+        }
+
+        public ArchiveSourceLease? DetachIfIdle(DateTime utcNow)
+        {
+            lock (_lock)
+            {
+                if (_disposed || _inner == null)
+                    return null;
+                if (Volatile.Read(ref _activeStreamCount) > 0
+                    || (_inner.StreamingSource != null && _inner.StreamingSource.ActiveReaderCount > 0))
+                {
+                    _lastAccessUtc = utcNow;
+                    return null;
+                }
+                if (_inner.StreamingSource?.Error != null || (utcNow - _lastAccessUtc) >= IdleTimeout)
+                {
+                    var lease = _inner;
+                    _inner = null;
+                    return lease;
+                }
+                return null;
+            }
+        }
+
+        public void Dispose()
+        {
+            ArchiveSourceLease? inner;
+            lock (_lock)
+            {
+                if (_disposed)
+                    return;
+                _disposed = true;
+                inner = _inner;
+                _inner = null;
+            }
+            try { inner?.Dispose(); } catch { }
+        }
+
+        private sealed class TrackedStream : Stream
+        {
+            private readonly Stream _inner;
+            private readonly Action _onDispose;
+            private int _disposed;
+
+            public TrackedStream(Stream inner, Action onDispose)
+            {
+                _inner = inner;
+                _onDispose = onDispose;
+            }
+
+            public override bool CanRead => _inner.CanRead;
+            public override bool CanSeek => _inner.CanSeek;
+            public override bool CanWrite => _inner.CanWrite;
+            public override long Length => _inner.Length;
+            public override long Position
+            {
+                get => _inner.Position;
+                set => _inner.Position = value;
+            }
+
+            public override void Flush() => _inner.Flush();
+            public override Task FlushAsync(CancellationToken cancellationToken) => _inner.FlushAsync(cancellationToken);
+            public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+            public override int Read(Span<byte> buffer) => _inner.Read(buffer);
+            public override int ReadByte() => _inner.ReadByte();
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+                _inner.ReadAsync(buffer, offset, count, cancellationToken);
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+                _inner.ReadAsync(buffer, cancellationToken);
+            public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
+            public override void SetLength(long value) => _inner.SetLength(value);
+            public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+
+            protected override void Dispose(bool disposing)
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                {
+                    try { if (disposing) _inner.Dispose(); }
+                    finally { _onDispose(); }
+                }
+                base.Dispose(disposing);
+            }
+
+            public override async ValueTask DisposeAsync()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                {
+                    try { await _inner.DisposeAsync().ConfigureAwait(false); }
+                    finally { _onDispose(); }
+                }
+            }
+        }
+    }
 
     /// <summary>Stable url-id for a file (hash of path+size, hex, url-safe).</summary>
     private static string StableId(string path, long size)
@@ -200,6 +594,26 @@ public partial class LibraryView : UserControl
         };
         if (_nets.Count == 0)
             _m.Status = "No network adapter — check cable/Wi-Fi.";
+        var settingsBtn = this.FindControl<Button>("BtnSettings");
+        if (settingsBtn != null)
+        {
+            settingsBtn.Click += async (_, _) =>
+            {
+                var owner = Top as Window;
+                if (owner != null)
+                {
+                    var dlg = new SettingsDialog(ClearArchiveCache);
+                    await dlg.ShowDialog(owner);
+                    if (dlg.Saved)
+                    {
+                        EnsureCacheManager(dlg.Settings);
+                        _m.Status = dlg.Settings.ExtractArchiveToTemp
+                            ? $"Settings saved — temp extraction enabled ({dlg.Settings.GetEffectiveTempDir()})."
+                            : "Settings saved — direct RAM live streaming enabled (zero temp disk usage).";
+                    }
+                }
+            };
+        }
         this.FindControl<Button>("BtnGuide").Click += async (_, _) =>
         {
             var owner = Top as Window;
@@ -311,12 +725,14 @@ public partial class LibraryView : UserControl
                     grid.Columns = cols;
             }
         };
-        // Double-click a card: PKGs queue for install, images copy to homebrew.
+        // Double-click a card: locked archives prompt password, PKGs queue for install, images copy to homebrew.
         this.FindControl<ListBox>("GamesList").DoubleTapped += async (_, e) =>
         {
             if ((e.Source as Control)?.DataContext is GameItem g)
             {
-                if (g.Role == "Image")
+                if (g.PasswordRequired)
+                    await UnlockArchiveAsync(g, enqueueAfter: true);
+                else if (g.Role == "Image")
                     await CopyImagesAsync(new[] { g });
                 else
                     EnqueueGames(new[] { g });
@@ -784,30 +1200,34 @@ public partial class LibraryView : UserControl
         var imgs = picked.Where(x => x.Role == "Image").ToList();
 
         menu.Items.Clear();
-        menu.Items.Add(CtxHeader(multi ? $"{picked.Count} items selected" : g.Title, g.Path));
+        menu.Items.Add(CtxHeader(multi ? $"{picked.Count} items selected" : g.Title, g.PhysicalPath));
         menu.Items.Add(new Separator());
 
         // Primary actions (same behaviour as double-click / toolbar buttons).
-        if (pkgs.Count > 0)
+        if (!multi && g.PasswordRequired)
+            menu.Items.Add(CtxAction("Unlock archive…", () => _ = UnlockArchiveAsync(g, enqueueAfter: false), primary: true));
+        else if (pkgs.Count > 0)
             menu.Items.Add(CtxAction(pkgs.Count > 1 ? $"Send {pkgs.Count} PKGs to console" : "Send PKG",
                 () => EnqueueGames(pkgs), primary: true));
+        if (!multi && g.IsArchived && !g.PasswordRequired)
+            menu.Items.Add(CtxAction("Pick PKGs from archive…", () => _ = OpenArchivePickerAsync(g.ArchivePath)));
         if (imgs.Count > 0)
             menu.Items.Add(CtxAction(imgs.Count > 1 ? $"Copy {imgs.Count} images to PS5" : "Copy images to PS5",
                 () => _ = CopyImagesAsync(imgs), primary: true));
 
         menu.Items.Add(new Separator());
-        menu.Items.Add(CtxAction("Open file location", () => ShowInExplorer(g.Path)));
+        menu.Items.Add(CtxAction("Open file location", () => ShowInExplorer(g.PhysicalPath)));
         if (multi)
         {
             menu.Items.Add(CtxAction($"Copy {picked.Count} paths", () =>
-                _ = CopyLinesAsync(picked.Select(x => x.Path), "Path", "paths")));
+                _ = CopyLinesAsync(picked.Select(x => x.PhysicalPath), "Path", "paths")));
             menu.Items.Add(CtxAction($"Copy {picked.Count} file names", () =>
-                _ = CopyLinesAsync(picked.Select(x => Path.GetFileName(x.Path)), "File name", "file names")));
+                _ = CopyLinesAsync(picked.Select(x => x.DisplayFileName), "File name", "file names")));
         }
         else
         {
-            menu.Items.Add(CtxAction("Copy path", () => _ = CopyTextAsync(g.Path, "Path")));
-            menu.Items.Add(CtxAction("Copy file name", () => _ = CopyTextAsync(Path.GetFileName(g.Path), "File name")));
+            menu.Items.Add(CtxAction("Copy path", () => _ = CopyTextAsync(g.PhysicalPath, "Path")));
+            menu.Items.Add(CtxAction("Copy file name", () => _ = CopyTextAsync(g.DisplayFileName, "File name")));
             if (!string.IsNullOrWhiteSpace(g.TitleId))
                 menu.Items.Add(CtxAction("Copy title ID", () => _ = CopyTextAsync(g.TitleId, "Title ID")));
         }
@@ -834,11 +1254,11 @@ public partial class LibraryView : UserControl
         var g = row.Game;
 
         menu.Items.Clear();
-        menu.Items.Add(CtxHeader(g.Title, g.Path));
+        menu.Items.Add(CtxHeader(g.Title, g.PhysicalPath));
         menu.Items.Add(new Separator());
-        menu.Items.Add(CtxAction("Open file location", () => ShowInExplorer(g.Path)));
-        menu.Items.Add(CtxAction("Copy path", () => _ = CopyTextAsync(g.Path, "Path")));
-        menu.Items.Add(CtxAction("Copy file name", () => _ = CopyTextAsync(Path.GetFileName(g.Path), "File name")));
+        menu.Items.Add(CtxAction("Open file location", () => ShowInExplorer(g.PhysicalPath)));
+        menu.Items.Add(CtxAction("Copy path", () => _ = CopyTextAsync(g.PhysicalPath, "Path")));
+        menu.Items.Add(CtxAction("Copy file name", () => _ = CopyTextAsync(g.DisplayFileName, "File name")));
         if (row.CanResend)
         {
             menu.Items.Add(new Separator());
@@ -853,6 +1273,7 @@ public partial class LibraryView : UserControl
     {
         try
         {
+            path = ArchivePathHelper.GetPhysicalPath(path);
             if (string.IsNullOrWhiteSpace(path)) { _m.Status = "No file path for this item."; return; }
             string full = Path.GetFullPath(path);
             if (File.Exists(full))
@@ -962,10 +1383,34 @@ public partial class LibraryView : UserControl
     /// </summary>
     private void RemoveRow(QueueItem row)
     {
+        // Cancel in-progress archive preparation / extraction immediately.
+        CancellationTokenSource? prepCts = null;
+        lock (_runLock)
+        {
+            if (_prepCts.Remove(row, out var cts))
+                prepCts = cts;
+        }
+        if (prepCts != null)
+        {
+            try { prepCts.Cancel(); } catch { }
+            Post(() =>
+            {
+                _m.Queue.Remove(row);
+                UpdateQueueLabel();
+                _m.Status = "Cancelled archive preparation.";
+            });
+            return;
+        }
         // Web/console-initiated pull: revoke the URL so the console stops.
         if (_consoleRowIds.TryGetValue(row, out var consoleId))
         {
+            _consoleRows.Remove(consoleId);
+            _consoleRowIds.Remove(row);
+            _consoleSpeed.Remove(row);
+            _consoleIdle.Remove(row);
+            _consoleLastReq.Remove(consoleId);
             _server?.Revoke(consoleId);
+            ReleaseArchiveLease(consoleId, force: true);
             Post(() =>
             {
                 _m.Queue.Remove(row);
@@ -993,6 +1438,8 @@ public partial class LibraryView : UserControl
         bool wasPending;
         lock (_runLock)
         {
+            _resumePreserveCoverage.Remove(row);
+            _solidArchiveRows.Remove(row);
             wasPending = _runQueue.Remove(row);
             if (wasPending)
             {
@@ -1020,7 +1467,14 @@ public partial class LibraryView : UserControl
             return;
         }
         if (revokeId != null)
+        {
             _server?.Revoke(revokeId);
+            ReleaseArchiveLease(revokeId, force: true);
+        }
+        else if (row.Game != null && _pathIds.TryGetValue(row.Game.Path, out var existingId))
+        {
+            ReleaseArchiveLease(existingId, force: true);
+        }
         Post(() =>
         {
             if (revokeId != null)
@@ -1128,13 +1582,28 @@ public partial class LibraryView : UserControl
         if (row.Game == null)
             return;
         string id;
+        bool requeueFresh = false;
         lock (_runLock)
         {
             if (!_pathIds.TryGetValue(row.Game.Path, out id!))
                 return;
-            _activeIds[row] = id;
-            _activeIdle[row] = 0;
-            _activeSince[row] = DateTime.UtcNow;
+            _speedSamples.Remove(row);
+            _stallSince.Remove(row);
+            // If an archived row's lease was already released (e.g. failed/stalled),
+            // re-queue it so PushOneAsync prepares a fresh source cleanly while preserving coverage.
+            if (row.Game.IsArchived && !_activeArchiveLeases.ContainsKey(id))
+            {
+                requeueFresh = true;
+                _resumePreserveCoverage.Add(row);
+                _runQueue.Remove(row);
+                _runQueue.Insert(0, row);
+            }
+            else
+            {
+                _activeIds[row] = id;
+                _activeIdle[row] = 0;
+                _activeSince[row] = DateTime.UtcNow;
+            }
             row.CanResume = false;
             if (!_running)
             {
@@ -1142,6 +1611,21 @@ public partial class LibraryView : UserControl
                 _ = RunQueueAsync();
             }
         }
+        if (requeueFresh)
+        {
+            if (_server != null && _server.ActiveRequestsFor(id) == 0)
+                _server.ResetServed(id, preserveCoverage: true);
+            Post(() =>
+            {
+                row.IsPaused = false;
+                row.State = "queued";
+                row.Message = "waiting… (re-preparing archive)";
+                UpdateQueueLabel();
+            });
+            return;
+        }
+        if (row.Game.IsArchived && _server != null && _server.ActiveRequestsFor(id) == 0)
+            _server.ResetServed(id, preserveCoverage: true);
         _server?.Unrevoke(id);
         Post(() =>
         {
@@ -1175,15 +1659,22 @@ public partial class LibraryView : UserControl
         }
         else
         {
-            // Resume everything: unpause, requeue orphans, wake the worker.
+            // Resume everything: delegate paused resumable rows to ResumeRow so paused archive
+            // streams and URL coverage are preserved without sending duplicate PS4 installs.
             bool startWorker = false;
+            var toResume = new List<QueueItem>();
             lock (_runLock)
             {
-                    _copyStop = false;
+                _copyStop = false;
                 foreach (var q in _m.Queue)
                 {
                     if (q.IsSent)
                         continue;
+                    if (q.IsPaused && q.CanResume && q.Game != null && _pathIds.ContainsKey(q.Game.Path))
+                    {
+                        toResume.Add(q);
+                        continue;
+                    }
                     bool wasCopyPaused = q.State == "copying" && q.IsPaused;
                     q.IsPaused = false;
                     if (q.State is "queued" or "sending")
@@ -1202,11 +1693,16 @@ public partial class LibraryView : UserControl
                         _ = LoopDPI.Core.ConsoleClient.PullPauseAsync(_m.PsIp, false);
                     }
                 }
-                if (!_running)
+                if (!_running && _runQueue.Any(q => !q.IsPaused))
                 {
                     _running = true;
                     startWorker = true;
                 }
+            }
+            foreach (var q in toResume)
+            {
+                q.IsPaused = false;
+                ResumeRow(q);
             }
             if (startWorker)
                 _ = RunQueueAsync();
@@ -1227,6 +1723,7 @@ public partial class LibraryView : UserControl
         bool startWorker = false;
         lock (_runLock)
         {
+            _resumePreserveCoverage.Remove(row);
             _runQueue.Remove(row);
             _runQueue.Insert(0, row);
             if (!_running)
@@ -1362,6 +1859,7 @@ public partial class LibraryView : UserControl
             return;
         var added = new List<string>();
         var loosePkgs = new List<string>();
+        var droppedArchives = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var f in files)
         {
             string p = f.Path.LocalPath;
@@ -1376,6 +1874,12 @@ public partial class LibraryView : UserControl
             else if (File.Exists(p) && Path.GetExtension(p).Equals(".pkg", StringComparison.OrdinalIgnoreCase))
             {
                 loosePkgs.Add(p);
+            }
+            else if (File.Exists(p) && ArchiveVolumeResolver.DetectKindFromPath(p) != ArchiveKind.None)
+            {
+                var res = ArchiveVolumeResolver.ResolveVolumes(p);
+                if (!string.IsNullOrEmpty(res.PrimaryPath))
+                    droppedArchives.Add(res.PrimaryPath);
             }
         }
         if (added.Count > 0)
@@ -1409,10 +1913,138 @@ public partial class LibraryView : UserControl
             else
                 _m.Status = "Could not read the dropped PKG(s).";
         }
-        else if (added.Count == 0)
+        foreach (var arch in droppedArchives)
         {
-            _m.Status = "Drop .pkg files (they go straight to the queue) or game folders.";
+            await OpenArchivePickerAsync(arch);
         }
+        if (loosePkgs.Count == 0 && added.Count == 0 && droppedArchives.Count == 0)
+        {
+            _m.Status = "Drop .pkg files, archives (.zip/.rar/.7z), or game folders.";
+        }
+    }
+
+    private async Task UnlockArchiveAsync(GameItem locked, bool enqueueAfter)
+    {
+        var owner = Top as Window;
+        string archivePath = locked.PhysicalPath;
+        if (owner == null || string.IsNullOrWhiteSpace(archivePath))
+            return;
+
+        var dlg = new ArchivePasswordDialog(archivePath, (pwd, ct) =>
+            Task.Run(() => GameReader.ReadArchive(archivePath, pwd, parseHeaders: true, ct: ct), ct));
+        await dlg.ShowDialog(owner);
+        if (!dlg.Confirmed || dlg.Result == null || dlg.Password == null)
+            return;
+
+        _passwords.Set(archivePath, dlg.Password);
+        var fresh = new List<GameItem>();
+        foreach (var e in dlg.Result.Entries)
+        {
+            if (e.PkgInfo == null)
+                continue;
+            string vp = ArchivePathHelper.MakeVirtualPath(dlg.Result.ArchivePath, e.EntryKey);
+            fresh.Add(ToGameItem(vp, e.PkgInfo));
+        }
+        lock (_runLock)
+        {
+            _all.RemoveAll(g =>
+                string.Equals(g.PhysicalPath, dlg.Result.ArchivePath, PathComparison) ||
+                string.Equals(g.ArchivePath, archivePath, PathComparison));
+            _all.AddRange(fresh);
+        }
+        LinkFamilies();
+        BumpLibraryVersion();
+        ApplyFilter();
+        _m.Status = $"Unlocked {Path.GetFileName(archivePath)} — {fresh.Count} PKG file(s) ready.";
+
+        if (enqueueAfter && fresh.Count > 0)
+        {
+            if (fresh.Count == 1)
+                EnqueueGames(fresh);
+            else
+                await ShowPickerAndEnqueueAsync(dlg.Result.ArchivePath, dlg.Result.Entries);
+        }
+    }
+
+    private async Task OpenArchivePickerAsync(string archivePath)
+    {
+        var owner = Top as Window;
+        if (owner == null || string.IsNullOrWhiteSpace(archivePath))
+            return;
+
+        _m.Status = $"Inspecting {Path.GetFileName(archivePath)}…";
+        _passwords.TryGet(archivePath, out var pwd);
+        var res = await Task.Run(() => GameReader.ReadArchive(archivePath, pwd, parseHeaders: true));
+
+        if (res.Status == ArchiveStatus.PasswordRequired || res.Status == ArchiveStatus.WrongPassword)
+        {
+            var pdlg = new ArchivePasswordDialog(res.ArchivePath, (tryPwd, ct) =>
+                Task.Run(() => GameReader.ReadArchive(res.ArchivePath, tryPwd, parseHeaders: true, ct: ct), ct));
+            await pdlg.ShowDialog(owner);
+            if (!pdlg.Confirmed || pdlg.Result == null || pdlg.Password == null)
+            {
+                _m.Status = "Archive unlock cancelled.";
+                return;
+            }
+            _passwords.Set(res.ArchivePath, pdlg.Password);
+            res = pdlg.Result;
+            // Refresh any matching entries already shown in the library.
+            lock (_runLock)
+            {
+                if (_all.RemoveAll(g => string.Equals(g.PhysicalPath, res.ArchivePath, PathComparison)) > 0)
+                {
+                    foreach (var e in res.Entries)
+                    {
+                        if (e.PkgInfo != null)
+                            _all.Add(ToGameItem(ArchivePathHelper.MakeVirtualPath(res.ArchivePath, e.EntryKey), e.PkgInfo));
+                    }
+                }
+            }
+            LinkFamilies();
+            BumpLibraryVersion();
+            ApplyFilter();
+        }
+
+        if (res.Status != ArchiveStatus.Ok)
+        {
+            _m.Status = $"Archive error ({res.Status}): {res.ErrorMessage ?? Path.GetFileName(archivePath)}";
+            return;
+        }
+        if (res.Entries.Count == 0)
+        {
+            _m.Status = $"No .pkg files found in {Path.GetFileName(archivePath)}.";
+            return;
+        }
+        if (res.Entries.Count == 1)
+        {
+            var e = res.Entries[0];
+            if (e.PkgInfo != null)
+                EnqueueGames(new[] { ToGameItem(ArchivePathHelper.MakeVirtualPath(res.ArchivePath, e.EntryKey), e.PkgInfo) });
+            return;
+        }
+        await ShowPickerAndEnqueueAsync(res.ArchivePath, res.Entries);
+    }
+
+    private async Task ShowPickerAndEnqueueAsync(string archivePath, IReadOnlyList<ArchiveEntryInfo> entries)
+    {
+        var owner = Top as Window;
+        if (owner == null)
+            return;
+        var dlg = new ArchivePickerDialog(archivePath, entries);
+        var selected = await dlg.ShowDialog<List<ArchiveEntryInfo>?>(owner);
+        if (selected == null || selected.Count == 0)
+        {
+            _m.Status = "Archive selection cancelled.";
+            return;
+        }
+        var items = new List<GameItem>(selected.Count);
+        foreach (var e in selected)
+        {
+            if (e.PkgInfo != null)
+                items.Add(ToGameItem(ArchivePathHelper.MakeVirtualPath(archivePath, e.EntryKey), e.PkgInfo));
+        }
+        if (items.Count > 0)
+            EnqueueGames(items);
     }
 
     /// <summary>Build a queue-ready GameItem from a parsed file (shared with library merge).</summary>
@@ -1425,11 +2057,28 @@ public partial class LibraryView : UserControl
             : info.IsDlc ? "DLC"
             : info.ContentType.Equals("gp", StringComparison.OrdinalIgnoreCase) ? "Patch"
             : "Game";
-        string meta = gid + gver + (role == "Game" ? "" : " • " + role);
+        string meta = info.PasswordRequired
+            ? "Password required — double-click to unlock"
+            : gid + gver + (role == "Game" ? "" : " • " + role);
+        string archFmt = info.ArchiveFormat ?? "";
+        string archBadge = info.PasswordRequired ? "LOCKED"
+            : archFmt == "zip" && !info.IsArchiveCompressed && !info.IsEncrypted ? "ZIP • STORE"
+            : archFmt.ToUpperInvariant();
+        string originTip = "";
+        if (info.IsArchived)
+        {
+            string archName = Path.GetFileName(info.ArchivePath!);
+            string mode = info.PasswordRequired ? "Encrypted (locked)"
+                : archFmt == "zip" && !info.IsArchiveCompressed && !info.IsEncrypted ? "Direct zero-copy Store ZIP"
+                : "Live RAM streaming (zero temp disk)";
+            originTip = string.IsNullOrEmpty(info.ArchiveEntryKey)
+                ? $"{archName}\n{mode}"
+                : $"{archName} → {info.ArchiveEntryKey}\n{mode}";
+        }
         return new GameItem
         {
             Path = path,
-            Title = string.IsNullOrWhiteSpace(info.Title) ? Path.GetFileName(path) : info.Title,
+            Title = string.IsNullOrWhiteSpace(info.Title) ? Path.GetFileName(ArchivePathHelper.GetPhysicalPath(path)) : info.Title,
             Meta = meta,
             SizeText = Program.FormatSize(info.PackageSize),
             SizeBytes = info.PackageSize,
@@ -1442,6 +2091,18 @@ public partial class LibraryView : UserControl
             ContentId = info.ContentId,
             TitleId = info.TitleId ?? "",
             Version = (info.Version ?? "").TrimStart('v', 'V'),
+            Digest = info.Digest ?? "",
+            ContentType = info.ContentType ?? "",
+            ArchivePath = info.ArchivePath ?? "",
+            ArchiveEntryKey = info.ArchiveEntryKey ?? "",
+            ArchiveFormat = archFmt,
+            ArchiveBadgeLabel = archBadge,
+            IsArchiveCompressed = info.IsArchiveCompressed,
+            IsEncrypted = info.IsEncrypted,
+            PasswordRequired = info.PasswordRequired,
+            IsSolidDeferred = info.IsSolidDeferred,
+            ArchiveVolumes = info.ArchiveVolumes,
+            OriginTooltip = originTip,
             Cover = info.Cover,
             HasCover = info.Cover != null,
             IconData = info.IconData,
@@ -1510,7 +2171,12 @@ public partial class LibraryView : UserControl
 
         _searchTimer.Stop();
         _roots.Clear();
-        _all.Clear();
+        lock (_runLock)
+        {
+            _all.Clear();
+        }
+        _passwords.Clear();
+        PruneCatalogArchiveSources(keepIds: null);
         _ctxGame = null;
         _ctxPicked.Clear();
         _ctxRow = null;
@@ -1545,7 +2211,10 @@ public partial class LibraryView : UserControl
         try
         {
             var prog = new Progress<string>(s => Post(() => _m.Status = s));
-            var found = await LibraryScanner.ScanAsync(roots, prog);
+            var found = await LibraryScanner.ScanAsync(
+                roots,
+                prog,
+                passwordLookup: p => _passwords.TryGet(p, out var pwd) ? pwd : null);
             Post(() => FillList(found, merge));
         }
         finally
@@ -1557,66 +2226,57 @@ public partial class LibraryView : UserControl
     /// <summary>Render scanned (or cached) games into the card list.</summary>
     private void FillList(List<LibraryScanner.ScannedGame> found, bool merge)
     {
-                if (!merge)
-                    _all.Clear();
-                else if (found.Count > 0)
+        var unlockedArchivePaths = new HashSet<string>(PathComparer);
+        var foundArchivePhysicalPaths = new HashSet<string>(PathComparer);
+        foreach (var g in found)
+        {
+            if (g.Info.IsFolder || !g.Info.IsArchived || string.IsNullOrEmpty(g.Info.ArchivePath))
+                continue;
+            string archKey = NormalizePathKey(g.Info.ArchivePath);
+            foundArchivePhysicalPaths.Add(archKey);
+            if (!g.Info.PasswordRequired)
+                unlockedArchivePaths.Add(archKey);
+        }
+
+        var itemsToAdd = new List<GameItem>(found.Count);
+        var foundPaths = new HashSet<string>(PathComparer);
+        foreach (var g in found)
+        {
+            // Folders stay out (not single files); images ride along
+            // for the console Images catalog, PKGs for Games.
+            if (g.Info.IsFolder)
+                continue;
+            if (g.Info.IsArchived && g.Info.PasswordRequired && !string.IsNullOrEmpty(g.Info.ArchivePath)
+                && unlockedArchivePaths.Contains(NormalizePathKey(g.Info.ArchivePath)))
+                continue;
+            if (!foundPaths.Add(g.Path))
+                continue;
+            itemsToAdd.Add(ToGameItem(g.Path, g.Info));
+        }
+
+        lock (_runLock)
+        {
+            if (!merge)
+                _all.Clear();
+            else if (foundPaths.Count > 0 || foundArchivePhysicalPaths.Count > 0)
+            {
+                for (int i = _all.Count - 1; i >= 0; i--)
                 {
-                    var paths = new HashSet<string>(found.Select(g => g.Path), StringComparer.OrdinalIgnoreCase);
-                    for (int i = _all.Count - 1; i >= 0; i--)
-                        if (paths.Contains(_all[i].Path))
-                            _all.RemoveAt(i);
+                    var cur = _all[i];
+                    if (foundPaths.Contains(cur.Path)
+                        || (cur.IsArchived && foundArchivePhysicalPaths.Contains(NormalizePathKey(cur.PhysicalPath))))
+                        _all.RemoveAt(i);
                 }
-                foreach (var g in found)
-                {
-                    // Folders stay out (not single files); images ride along
-                    // for the console Images catalog, PKGs for Games.
-                    if (g.Info.IsFolder)
-                        continue;
-                    string gid = !string.IsNullOrWhiteSpace(g.Info.TitleId)
-                        ? g.Info.TitleId : g.Info.ContentId;
-                    string gver = string.IsNullOrWhiteSpace(g.Info.Version)
-                        ? "" : " • v" + g.Info.Version.TrimStart('v', 'V');
-                    string fmt = string.IsNullOrEmpty(g.Info.Format) ? "pkg" : g.Info.Format;
-                    string role = fmt != "pkg" ? "Image"
-                        : g.Info.IsDlc ? "DLC"
-                        : g.Info.ContentType.Equals("gp", StringComparison.OrdinalIgnoreCase) ? "Patch"
-                        : "Game";
-                    string meta = gid + gver + (role == "Game" ? "" : " • " + role);
-                    _all.Add(new GameItem
-                    {
-                        Path = g.Path,
-                        Title = string.IsNullOrWhiteSpace(g.Info.Title) ? Path.GetFileName(g.Path) : g.Info.Title,
-                        Meta = meta,
-                        SizeText = Program.FormatSize(g.Info.PackageSize),
-                        SizeBytes = g.Info.PackageSize,
-                        Platform = g.Info.Format == "pkg"
-                            ? (string.IsNullOrWhiteSpace(g.Info.Platform) ? "PKG" : g.Info.Platform)
-                            : $"{(string.IsNullOrWhiteSpace(g.Info.Platform) ? "PS5" : g.Info.Platform)} • {g.Info.Format}",
-                        Format = fmt,
-                        FormatLabel = fmt.ToUpperInvariant(),
-                        IsFolder = g.Info.IsFolder,
-                        ContentId = g.Info.ContentId,
-                        TitleId = g.Info.TitleId ?? "",
-                        Version = (g.Info.Version ?? "").TrimStart('v', 'V'),
-                        Cover = g.Info.Cover,
-                        HasCover = g.Info.Cover != null,
-                        IconData = g.Info.IconData,
-                        IsPs5 = (g.Info.Platform ?? "").StartsWith("PS5"),
-                        IsPs4 = (g.Info.Platform ?? "").StartsWith("PS4"),
-                        IsDlc = g.Info.IsDlc,
-                        FamilyKey = FamilyKeyOf(g.Info, g.Path),
-                        Role = role,
-                        CardRadius = new CornerRadius(2),
-                        ImageRadius = new CornerRadius((g.Info.Platform ?? "").StartsWith("PS5") ? 13 : 9),
-                    });
-                }
-                LinkFamilies();
-                WriteIconDiag();
-                BumpLibraryVersion();
-                ApplyFilter();
-                _m.Status = _all.Count == 0
-                    ? (_roots.Count == 0 ? "Add a folder or drives first." : "No PKG files found.")
-                    : $"{_all.Count} games in library.";
+            }
+            _all.AddRange(itemsToAdd);
+        }
+        LinkFamilies();
+        WriteIconDiag();
+        BumpLibraryVersion();
+        ApplyFilter();
+        _m.Status = _all.Count == 0
+            ? (_roots.Count == 0 ? "Add a folder or drives first." : "No PKG files found.")
+            : $"{_all.Count} games in library.";
     }
 
     /// <summary>
@@ -1740,7 +2400,10 @@ public partial class LibraryView : UserControl
         string tid = (info.TitleId ?? "").Trim().ToUpperInvariant();
         if (tid.Length >= 4)
             return tid;
-        return "FILE:" + Path.GetFileName(path).ToUpperInvariant();
+        string name = info.IsArchived && !string.IsNullOrEmpty(info.ArchiveEntryKey)
+            ? Path.GetFileName(info.ArchiveEntryKey)
+            : Path.GetFileName(ArchivePathHelper.GetPhysicalPath(path));
+        return "FILE:" + name.ToUpperInvariant();
     }
 
     private static int RoleRank(string role) => role switch
@@ -2118,10 +2781,19 @@ public partial class LibraryView : UserControl
     /// </summary>
     private void EnqueueGames(IEnumerable<GameItem> picked)
     {
-        var wanted = picked.Where(IsPkg).ToList();
+        var pickedList = picked.ToList();
+        var locked = pickedList.FirstOrDefault(g => g.PasswordRequired);
+        if (locked != null && pickedList.Count == 1)
+        {
+            _ = UnlockArchiveAsync(locked, enqueueAfter: true);
+            return;
+        }
+        var wanted = pickedList.Where(g => IsPkg(g) && !g.PasswordRequired).ToList();
         if (wanted.Count == 0)
         {
-            _m.Status = "No .pkg in the selection — pick PKG files to install.";
+            _m.Status = locked != null
+                ? "Unlock password-protected archives first (double-click card)."
+                : "No .pkg in the selection — pick PKG files to install.";
             return;
         }
         // Don't double-push a file that's already queued/downloading; use its
@@ -2520,6 +3192,7 @@ public partial class LibraryView : UserControl
                 _server.CatalogProvider = null;
             StopPcAnnounce();
             _shared = false;
+            PruneCatalogArchiveSources(keepIds: null);
             Post(() =>
             {
                 UpdateShareLabel();
@@ -2552,6 +3225,7 @@ public partial class LibraryView : UserControl
     private IReadOnlyList<LoopDPI.Core.CatalogEntry> BuildCatalog()
     {
         var rows = new List<LoopDPI.Core.CatalogEntry>();
+        var liveArchiveIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
             GameItem[] snap;
@@ -2561,10 +3235,44 @@ public partial class LibraryView : UserControl
             }
             foreach (var g in snap)
             {
-                if (g.IsFolder)
+                if (g.IsFolder || g.PasswordRequired)
                     continue;
                 string id = IdFor(g);
-                _registry[id] = g.Path;
+                lock (_runLock)
+                {
+                    _idGames[id] = g;
+                }
+                if (g.IsArchived)
+                {
+                    liveArchiveIds.Add(id);
+                    if (_server != null)
+                    {
+                        LazyCatalogArchiveSource? created = null;
+                        lock (_runLock)
+                        {
+                            if (!_activeArchiveLeases.ContainsKey(id) && !_catalogArchiveSources.ContainsKey(id))
+                            {
+                                var volumes = g.ArchiveVolumes is { Count: > 0 }
+                                    ? g.ArchiveVolumes
+                                    : ArchiveVolumeResolver.ResolveVolumes(g.ArchivePath).Volumes;
+                                var kind = ArchiveVolumeResolver.DetectKindFromPath(g.ArchivePath);
+                                if (kind != ArchiveKind.None && volumes.Count > 0)
+                                {
+                                    var entryRef = new ArchiveEntryRef(g.ArchivePath, g.ArchiveEntryKey, kind, volumes);
+                                    _passwords.TryGet(g.ArchivePath, out var pwd);
+                                    created = new LazyCatalogArchiveSource(entryRef, g.SizeBytes, pwd, AppSettings.Load, EnsureCacheManager);
+                                    _catalogArchiveSources[id] = created;
+                                }
+                            }
+                        }
+                        if (created != null)
+                            _server.RegisterSource(id, created);
+                    }
+                }
+                else
+                {
+                    _registry[id] = g.Path;
+                }
                 // A fresh catalog fetch (console Refresh) means fresh intent
                 // to serve: heal ids stuck revoked by an old cancel/pause,
                 // which otherwise 404 both /pkg and /icon forever on web installs.
@@ -2587,9 +3295,9 @@ public partial class LibraryView : UserControl
                     SizeText = g.SizeText,
                     Role = g.Role,
                     FamilyKey = g.FamilyKey,
-                    Platform = g.IsPs4 ? "PS4" : "PS5",
+                    Platform = g.IsPs4 ? "PS4" : g.IsPs5 ? "PS5" : (g.IsArchived ? "" : "PS5"),
                     Format = g.Format,
-                    File = System.IO.Path.GetFileName(g.Path),
+                    File = g.DisplayFileName,
                     HasIcon = hasIcon,
                 });
             }
@@ -2597,6 +3305,7 @@ public partial class LibraryView : UserControl
         catch
         {
         }
+        PruneCatalogArchiveSources(liveArchiveIds);
         return rows;
     }
 
@@ -2606,10 +3315,9 @@ public partial class LibraryView : UserControl
     private readonly Dictionary<QueueItem, string> _activeIds = new();
     private readonly Dictionary<QueueItem, int> _activeIdle = new();
     private readonly Dictionary<QueueItem, DateTime> _activeSince = new();
-    // Last (time, bytes) per active row: 10 min of zero progress mid-download
-    // fails the row honestly (manual ⟳ Reinstall) — never auto-retried,
-    // never blocking the rest of the queue.
-    private readonly Dictionary<QueueItem, (DateTime T, long Bytes)> _stallSince = new();
+    // Last (time, bytes, decompressor progress, reopen count) per active row: 10 min of zero progress
+    // mid-download fails the row honestly (manual ⟳ Reinstall) — never auto-retried, never blocking the queue.
+    private readonly Dictionary<QueueItem, (DateTime T, long Bytes, long Decompressed, long PrefixFilled, int Reopens)> _stallSince = new();
     // ETA tracking: last (time, total served bytes) sample across ticks.
     private DateTime _etaLastTime = DateTime.UtcNow;
     private long _etaLastServed;
@@ -2695,15 +3403,53 @@ public partial class LibraryView : UserControl
         }
     }
 
-    /// <summary>Full PKG header for the GoldHEN wire format; falls back to library fields.</summary>
-    private static PkgInfo BuildPkgInfo(GameItem g)
+    /// <summary>Full PKG header for the GoldHEN wire format; reads from IRangeSource for archived items.</summary>
+    private static PkgInfo BuildPkgInfo(GameItem g, IRangeSource? source = null)
     {
         try
         {
-            using var fs = File.Open(g.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            var info = PkgReader.Read(fs);
-            if (info != null)
-                return info;
+            if (source != null)
+            {
+                PkgInfo? info = source is StreamingArchiveRangeSource streamSrc
+                    ? streamSrc.ReadWarmPkgInfo()
+                    : ReadFromSource(source);
+                if (info != null)
+                {
+                    if (!string.IsNullOrWhiteSpace(info.Title))
+                        return info;
+                    return new PkgInfo
+                    {
+                        Title = g.Title,
+                        ContentId = info.ContentId,
+                        TitleId = info.TitleId,
+                        ContentType = info.ContentType,
+                        Version = info.Version,
+                        IsDlc = info.IsDlc,
+                        Platform = info.Platform,
+                        Description = info.Description,
+                        PackageSize = info.PackageSize > 0 ? info.PackageSize : (source.Length > 0 ? source.Length : g.SizeBytes),
+                        Format = string.IsNullOrEmpty(info.Format) ? g.Format : info.Format,
+                        Digest = info.Digest,
+                        IconData = info.IconData,
+                        Params = info.Params,
+                        ArchivePath = info.ArchivePath,
+                        ArchiveEntryKey = info.ArchiveEntryKey,
+                        ArchiveFormat = info.ArchiveFormat,
+                        IsArchiveCompressed = info.IsArchiveCompressed,
+                        IsEncrypted = info.IsEncrypted,
+                        PasswordRequired = info.PasswordRequired,
+                        IsSolidDeferred = info.IsSolidDeferred,
+                        ArchiveVolumes = info.ArchiveVolumes,
+                    };
+                }
+            }
+            else if (!g.IsArchived)
+            {
+                using var fs = File.Open(g.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                var info = PkgReader.Read(fs);
+                if (info != null)
+                    return info;
+            }
         }
         catch { }
         return new PkgInfo
@@ -2711,11 +3457,100 @@ public partial class LibraryView : UserControl
             Title = g.Title,
             ContentId = g.ContentId,
             TitleId = g.TitleId,
+            ContentType = g.ContentType,
             Version = g.Version,
+            IsDlc = g.IsDlc,
             Platform = g.Platform,
-            PackageSize = g.SizeBytes,
+            PackageSize = source?.Length ?? g.SizeBytes,
+            Digest = g.Digest,
             IconData = g.IconData,
+            IsSolidDeferred = g.IsSolidDeferred,
         };
+    }
+
+    private static bool HasRealPkgMetadata(PkgInfo pkg) =>
+        !string.IsNullOrWhiteSpace(pkg.Platform)
+        || !string.IsNullOrWhiteSpace(pkg.ContentId)
+        || !string.IsNullOrWhiteSpace(pkg.TitleId)
+        || !string.IsNullOrWhiteSpace(pkg.Digest);
+
+    private void ApplyWarmedMetadata(GameItem queuedGame, PkgInfo pkg, Avalonia.Media.Imaging.Bitmap? warmedCover)
+    {
+        var targets = new List<GameItem> { queuedGame };
+        bool inLibrary = false;
+        lock (_runLock)
+        {
+            foreach (var g in _all)
+            {
+                if (ReferenceEquals(g, queuedGame))
+                {
+                    inLibrary = true;
+                    continue;
+                }
+                if (string.Equals(g.Path, queuedGame.Path, PathComparison))
+                {
+                    targets.Add(g);
+                    inLibrary = true;
+                }
+            }
+        }
+
+        string title = !string.IsNullOrWhiteSpace(pkg.Title) ? pkg.Title : queuedGame.Title;
+        string contentId = !string.IsNullOrWhiteSpace(pkg.ContentId) ? pkg.ContentId : queuedGame.ContentId;
+        string titleId = !string.IsNullOrWhiteSpace(pkg.TitleId) ? pkg.TitleId : queuedGame.TitleId;
+        string version = !string.IsNullOrWhiteSpace(pkg.Version) ? pkg.Version.TrimStart('v', 'V') : queuedGame.Version;
+        string digest = !string.IsNullOrWhiteSpace(pkg.Digest) ? pkg.Digest : queuedGame.Digest;
+        string contentType = !string.IsNullOrWhiteSpace(pkg.ContentType) ? pkg.ContentType : queuedGame.ContentType;
+        string platform = !string.IsNullOrWhiteSpace(pkg.Platform) ? pkg.Platform : queuedGame.Platform;
+        bool isPs5 = platform.StartsWith("PS5", StringComparison.OrdinalIgnoreCase);
+        bool isPs4 = platform.StartsWith("PS4", StringComparison.OrdinalIgnoreCase);
+        bool isDlc = pkg.IsDlc;
+        string role = isDlc ? "DLC"
+            : contentType.Equals("gp", StringComparison.OrdinalIgnoreCase) ? "Patch"
+            : "Game";
+        string gid = !string.IsNullOrWhiteSpace(titleId) ? titleId : contentId;
+        string gver = string.IsNullOrWhiteSpace(version) ? "" : " • v" + version;
+        string meta = gid + gver + (role == "Game" ? "" : " • " + role);
+        string familyKey = FamilyKeyOf(new PkgInfo { TitleId = titleId, IsDlc = isDlc, ArchivePath = queuedGame.ArchivePath, ArchiveEntryKey = queuedGame.ArchiveEntryKey }, queuedGame.Path);
+        var imageRadius = new CornerRadius(isPs5 ? 13 : 9);
+
+        foreach (var target in targets)
+        {
+            target.Title = title;
+            target.ContentId = contentId;
+            target.TitleId = titleId;
+            target.Version = version;
+            target.Digest = digest;
+            target.ContentType = contentType;
+            target.Platform = string.IsNullOrWhiteSpace(platform) ? target.Platform : platform;
+            target.IsPs5 = isPs5;
+            target.IsPs4 = isPs4;
+            target.ImageRadius = imageRadius;
+            target.IsDlc = isDlc;
+            target.Role = role;
+            target.Meta = meta;
+            target.FamilyKey = familyKey;
+            if (pkg.IconData is { Length: > 0 })
+                target.IconData = pkg.IconData;
+            if (warmedCover != null)
+            {
+                target.Cover = warmedCover;
+                target.HasCover = true;
+            }
+            target.IsSolidDeferred = false;
+        }
+
+        if (inLibrary)
+        {
+            LinkFamilies();
+            BumpLibraryVersion();
+        }
+    }
+
+    private static PkgInfo? ReadFromSource(IRangeSource source)
+    {
+        using var s = source.OpenAt(0);
+        return PkgReader.Read(s, source.Length);
     }
 
     /// <summary>Register + push a single PKG; download is tracked by MonitorTick.</summary>
@@ -2724,19 +3559,223 @@ public partial class LibraryView : UserControl
         string id = IdFor(item.Game);
         lock (_runLock)
         {
+            _idGames[id] = item.Game;
+            bool preserveCoverage = _resumePreserveCoverage.Remove(item);
+            if (item.Game.IsSolidDeferred)
+                _solidArchiveRows.Add(item);
             // Fresh (re)push of an idle url: un-revoke (undo Stop) and zero
-            // its counter so progress starts clean. If another active row
-            // shares the url, keep its running counter.
+            // its counter so progress starts clean (preserving merged coverage on resume).
             if (!_activeIds.Values.Contains(id))
-                _server!.ResetServed(id);
+            {
+                if (preserveCoverage)
+                    _server!.ResetServed(id, preserveCoverage: true);
+                else if (_server!.ActiveRequestsFor(id) == 0)
+                    _server!.ResetServed(id);
+            }
         }
-        _registry[id] = item.Game.Path;
+
+        ArchiveSourceLease? archiveLease = null;
+        if (item.Game.IsArchived)
+        {
+            string? pwd = null;
+            if (item.Game.IsEncrypted && !_passwords.TryGet(item.Game.ArchivePath, out pwd))
+            {
+                bool unlocked = await Dispatcher.UIThread.InvokeAsync(async () =>
+                {
+                    var owner = Top as Window;
+                    if (owner == null)
+                        return false;
+                    var pdlg = new ArchivePasswordDialog(item.Game.ArchivePath, (tryPwd, ct) =>
+                        Task.Run(() => GameReader.ReadArchive(item.Game.ArchivePath, tryPwd, parseHeaders: true, ct: ct), ct));
+                    await pdlg.ShowDialog(owner);
+                    if (pdlg.Confirmed && pdlg.Password != null)
+                    {
+                        _passwords.Set(item.Game.ArchivePath, pdlg.Password);
+                        pwd = pdlg.Password;
+                        return true;
+                    }
+                    return false;
+                });
+                if (!unlocked)
+                {
+                    Post(() =>
+                    {
+                        item.State = "failed";
+                        item.Message = "password required";
+                        item.CanResume = true;
+                        UpdateQueueLabel();
+                    });
+                    return;
+                }
+            }
+
+            var settings = AppSettings.Load();
+            var volumes = item.Game.ArchiveVolumes is { Count: > 0 }
+                ? item.Game.ArchiveVolumes
+                : ArchiveVolumeResolver.ResolveVolumes(item.Game.ArchivePath).Volumes;
+            var kind = ArchiveVolumeResolver.DetectKindFromPath(item.Game.ArchivePath);
+            var entryRef = new ArchiveEntryRef(item.Game.ArchivePath, item.Game.ArchiveEntryKey, kind, volumes);
+
+            try
+            {
+                ArchiveCacheManager? cache = settings.ExtractArchiveToTemp ? EnsureCacheManager(settings) : null;
+                archiveLease = await Task.Run(() => ArchiveSourceFactory.Create(entryRef, item.Game.SizeBytes, settings, cache, pwd));
+            }
+            catch (InsufficientDiskSpaceException ex)
+            {
+                await Dispatcher.UIThread.InvokeAsync(async () =>
+                {
+                    var owner = Top as Window;
+                    if (owner != null)
+                    {
+                        var dlg = new ConfirmDialog(
+                            "Insufficient disk space",
+                            "Not enough free space in temp folder",
+                            $"Required: {Program.FormatSize(ex.RequiredBytes)}\n" +
+                            $"Available: {Program.FormatSize(ex.AvailableBytes)}\n" +
+                            $"Folder: {ex.TempDirectory}\n\n" +
+                            "Open Settings to pick another folder or switch back to zero-temp live streaming?",
+                            "Open Settings");
+                        await dlg.ShowDialog(owner);
+                        if (dlg.Confirmed)
+                        {
+                            var sdlg = new SettingsDialog(ClearArchiveCache);
+                            await sdlg.ShowDialog(owner);
+                            if (sdlg.Saved)
+                                EnsureCacheManager(sdlg.Settings);
+                        }
+                    }
+                    item.State = "failed";
+                    item.Message = $"insufficient temp space ({Program.FormatSize(ex.AvailableBytes)} free)";
+                    item.CanResume = true;
+                    UpdateQueueLabel();
+                });
+                return;
+            }
+            catch (Exception ex)
+            {
+                Post(() =>
+                {
+                    item.State = "failed";
+                    item.Message = Short(ex.Message);
+                    item.CanResume = true;
+                    UpdateQueueLabel();
+                });
+                return;
+            }
+
+            using var prepCts = new CancellationTokenSource();
+            lock (_runLock)
+            {
+                _prepCts[item] = prepCts;
+            }
+            try
+            {
+                if (archiveLease.Mode == ArchiveServeMode.LiveStream && archiveLease.StreamingSource != null)
+                {
+                    Post(() =>
+                    {
+                        item.State = "preparing";
+                        item.Percent = 0;
+                        item.Speed = "";
+                        item.Message = item.Game.IsSolidDeferred
+                            ? "seeking solid archive header…"
+                            : "warming stream header…";
+                        _m.Status = $"Preparing stream: {item.Game.Title}";
+                    });
+                    await archiveLease.StreamingSource.WarmUpPrefixAsync(ct: prepCts.Token);
+                }
+                else if (archiveLease.Mode == ArchiveServeMode.TempCache && archiveLease.CachedSource != null)
+                {
+                    Post(() =>
+                    {
+                        item.State = "extracting";
+                        item.Percent = 0;
+                        item.Speed = "";
+                        item.Message = "extracting to temp…";
+                        _m.Status = $"Extracting: {item.Game.Title}";
+                    });
+                    var prog = new Progress<ExtractionProgress>(ep =>
+                    {
+                        Post(() =>
+                        {
+                            item.Percent = ep.Percent;
+                            item.Speed = ep.BytesPerSec > 0 ? FormatSpeed(ep.BytesPerSec) : "";
+                            item.Message = ep.IsComplete
+                                ? "extraction complete"
+                                : $"extracting {ep.Percent:F0}% ({Program.FormatSize(ep.ExtractedBytes)} / {Program.FormatSize(ep.TotalBytes)})";
+                        });
+                    });
+                    await archiveLease.CachedSource.EnsureExtractedAsync(prog, prepCts.Token);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                DisposeInBackground(archiveLease);
+                return;
+            }
+            catch (Exception ex)
+            {
+                DisposeInBackground(archiveLease);
+                Post(() =>
+                {
+                    item.State = "failed";
+                    item.Speed = "";
+                    item.Message = Short(ex.Message);
+                    item.CanResume = true;
+                    UpdateQueueLabel();
+                });
+                return;
+            }
+            finally
+            {
+                lock (_runLock)
+                {
+                    _prepCts.Remove(item);
+                }
+            }
+
+            // Replace any prior lease on this id safely, then register the prepared source.
+            ArchiveSourceLease? oldLease = null;
+            LazyCatalogArchiveSource? oldLazy = null;
+            lock (_runLock)
+            {
+                _activeArchiveLeases.TryGetValue(id, out oldLease);
+                _activeArchiveLeases[id] = archiveLease;
+                _catalogArchiveSources.Remove(id, out oldLazy);
+            }
+            DisposeInBackground(oldLease, oldLazy);
+            _server!.RegisterSource(id, archiveLease.Source);
+        }
+        else
+        {
+            _registry[id] = item.Game.Path;
+        }
+
         _server!.Unrevoke(id);
-        string url = _server!.UrlFor(_m.PcIp, id);
-        // Cover PNG for the console installer UI (LoopDPI shows icon_url).
-        // Patches/DLCs often bundle no icon: use the family's base cover.
+        string url = _server!.UrlForPkg(_m.PcIp, id);
+        // Build full PKG metadata off the UI thread (from warmed RAM prefix for live streams)
+        // so icons, digests, and PS4 routing are valid before pushing to PS4.
+        var (pkg, warmedCover) = await Task.Run(() =>
+        {
+            var info = BuildPkgInfo(item.Game, archiveLease?.Source);
+            Avalonia.Media.Imaging.Bitmap? cover = null;
+            if (item.Game.IsArchived && info.IconData is { Length: > 0 })
+                cover = info.Cover;
+            return (info, cover);
+        });
+        if (item.Game.IsArchived && !pkg.IsSolidDeferred && HasRealPkgMetadata(pkg))
+            Post(() => ApplyWarmedMetadata(item.Game, pkg, warmedCover));
+
+        string pushTitle = !string.IsNullOrWhiteSpace(pkg.Title) ? pkg.Title : item.Game.Title;
+        bool isPs4 = item.Game.IsPs4
+            || (pkg.Platform ?? "").StartsWith("PS4", StringComparison.OrdinalIgnoreCase)
+            || item.Game.Platform.StartsWith("PS4", StringComparison.OrdinalIgnoreCase)
+            || _m.SequentialMode;
+
         string? iconUrl = null;
-        if (EffectiveIcon(item.Game) is { Length: > 0 } icon)
+        byte[]? icon = pkg.IconData is { Length: > 0 } ? pkg.IconData : EffectiveIcon(item.Game);
+        if (icon is { Length: > 0 })
         {
             _server!.RegisterIcon(id, icon);
             iconUrl = _server!.IconUrlFor(_m.PcIp, id);
@@ -2744,43 +3783,56 @@ public partial class LibraryView : UserControl
         Post(() =>
         {
             item.State = "sending";
+            item.Percent = 0;
+            item.Speed = "";
             item.Message = "pushing…";
-            _m.Status = $"Installing PKG: {item.Game.Title}";
+            _m.Status = $"Installing PKG: {pushTitle}";
         });
         // PS4: trust the IP like DPI does — no detect gate. RPI post
-        // first (cheap, raw PKG URL), GoldHEN inject as fallback with the
+        // first (cheap, clean .pkg URL), GoldHEN inject as fallback with the
         // JSON manifest URL in the struct (DPI RegisterJSON protocol:
         // payload fetches the manifest, BGFT downloads pieces[]).
-        if (item.Game.IsPs4 || (item.Game.Platform ?? "").StartsWith("PS4"))
+        if (isPs4)
         {
             Post(() => { item.Message = "pushing via PS4…"; });
-            PkgInfo pkg = BuildPkgInfo(item.Game);
             string method4 = "rpi";
             bool ok4;
             string reply4;
-            (ok4, reply4) = await Ps4Installer.PushRpiAsync(_m.PsIp, url, item.Game.Title, iconUrl);
+            (ok4, reply4) = await Ps4Installer.PushRpiAsync(_m.PsIp, url, pushTitle, iconUrl);
             if (!ok4)
             {
                 Post(() => { item.Message = "RPI silent — trying GoldHEN…"; });
-                // Multi-piece manifest: BGFT pulls pieces in parallel
-                // (4 connections for 1GB+), each served from /pkg/{id}.p{i}.
-                // Split by REAL file size: header/scan metadata can be wrong
-                // (a 4GB file once read as <256MB and stayed single-piece).
-                // If piece registration fails, fall back to the whole-file
-                // url (a .p0 url with no registration is a guaranteed 404).
                 long realSize;
-                try { realSize = new FileInfo(item.Game.Path).Length; }
-                catch { realSize = pkg.PackageSize; }
-                int n = Ps4Installer.SplitCount(realSize);
+                int n;
+                if (archiveLease != null)
+                {
+                    realSize = archiveLease.Source.Length;
+                    n = archiveLease.RecommendedSplitCount;
+                }
+                else
+                {
+                    try { realSize = new FileInfo(item.Game.Path).Length; }
+                    catch { realSize = pkg.PackageSize; }
+                    n = Ps4Installer.SplitCount(realSize);
+                }
                 string pieceErr = "";
                 _server!.UnregisterPieces(id);
-                try { _server!.RegisterPieces(id, item.Game.Path, n); }
-                catch (Exception ex) { n = 0; pieceErr = ex.GetType().Name + ": " + ex.Message; }
+                if (n > 1)
+                {
+                    try
+                    {
+                        if (archiveLease != null)
+                            _server!.RegisterPieces(id, archiveLease.Source, n);
+                        else
+                            _server!.RegisterPieces(id, item.Game.Path, n);
+                    }
+                    catch (Exception ex) { n = 1; pieceErr = ex.GetType().Name + ": " + ex.Message; }
+                }
                 _server!.RegisterManifest(id, n > 1
                     ? Ps4Installer.BuildManifest(
                         i => _server!.UrlFor(_m.PcIp, RangeFileServer.PieceId(id, i)),
-                        pkg.PackageSize, n, pkg.Digest)
-                    : Ps4Installer.BuildManifest(url, pkg.PackageSize, pkg.Digest));
+                        realSize, n, pkg.Digest)
+                    : Ps4Installer.BuildManifest(url, realSize, pkg.Digest));
                 if (pieceErr.Length > 0)
                 {
                     try
@@ -2818,11 +3870,18 @@ public partial class LibraryView : UserControl
                             _m.Status = $"PS4 {method4} push failed: {reply4}";
                             UpdateQueueLabel();
                         });
-                        return;
                     }
-                    _activeIds[item] = id;
-                    _activeIdle[item] = 0;
-                    _activeSince[item] = DateTime.UtcNow;
+                    else
+                    {
+                        _activeIds[item] = id;
+                        _activeIdle[item] = 0;
+                        _activeSince[item] = DateTime.UtcNow;
+                    }
+                }
+                if (!ok4)
+                {
+                    ReleaseArchiveLease(id);
+                    return;
                 }
                 Post(() =>
                 {
@@ -2832,7 +3891,7 @@ public partial class LibraryView : UserControl
                 return;
             }
         int baselineRc = await ConsoleClient.GetInstallRcAsync(_m.PsIp) ?? -999;
-        var (ok, reply) = await ConsoleClient.PushAsync(_m.PsIp, url, item.Game.Title, iconUrl);
+        var (ok, reply) = await ConsoleClient.PushAsync(_m.PsIp, url, pushTitle, iconUrl);
         lock (_runLock)
         {
             if (!ok)
@@ -2844,11 +3903,18 @@ public partial class LibraryView : UserControl
                     item.CanResume = true;
                     UpdateQueueLabel();
                 });
-                return;
             }
-            _activeIds[item] = id;
-            _activeIdle[item] = 0;
-            _activeSince[item] = DateTime.UtcNow;
+            else
+            {
+                _activeIds[item] = id;
+                _activeIdle[item] = 0;
+                _activeSince[item] = DateTime.UtcNow;
+            }
+        }
+        if (!ok)
+        {
+            ReleaseArchiveLease(id);
+            return;
         }
         Post(() =>
         {
@@ -2895,14 +3961,17 @@ public partial class LibraryView : UserControl
 
     private void FailInstallRow(QueueItem item, int rc)
     {
+        string? releaseId = null;
         lock (_runLock)
         {
-            if (!_activeIds.Remove(item)) return;
+            if (!_activeIds.Remove(item, out releaseId)) return;
             _activeIdle.Remove(item);
             _activeSince.Remove(item);
             _stallSince.Remove(item);
             _speedSamples.Remove(item);
         }
+        if (releaseId != null)
+            ReleaseArchiveLease(releaseId);
         string code = $"0x{(uint)rc:X8}";
         string hint = InstallErrorHint((uint)rc);
         Post(() =>
@@ -3087,14 +4156,40 @@ public partial class LibraryView : UserControl
         foreach (var (item, id, _, _) in snap)
         {
             long size = item.Game.SizeBytes;
-            long delta = _server!.ServedFor(id);
-            totalSize += size;
-            totalServed += Math.Min(delta, size);
+            long rawServed = _server!.ServedFor(id);
+            int activeReqs = _server!.ActiveRequestsFor(id);
+            bool isArchivedActive;
+            StreamingArchiveRangeSource? streamSrc = null;
+            bool isSolidRow;
             lock (_runLock)
             {
                 if (!_activeIds.ContainsKey(item))
                     continue;
-                if (IsDownloaded(delta, size))
+                isArchivedActive = _activeArchiveLeases.TryGetValue(id, out var activeLease);
+                streamSrc = activeLease?.StreamingSource;
+                isSolidRow = _solidArchiveRows.Contains(item) || item.Game.IsSolidDeferred;
+            }
+            long covered = isArchivedActive ? _server!.UniqueBytesServedFor(id) : rawServed;
+            long shownDelta = isArchivedActive && size > 0 ? Math.Min(size, covered) : (isArchivedActive ? covered : rawServed);
+            totalSize += size;
+            totalServed += size > 0 ? Math.Min(shownDelta, size) : shownDelta;
+
+            long decompressed = streamSrc?.BytesDecompressed ?? 0;
+            long prefixFilled = streamSrc?.PrefixFilledBytes ?? 0;
+            int reopens = streamSrc?.ReopenCount ?? 0;
+            bool streamLive = streamSrc != null && streamSrc.Error == null && !streamSrc.IsCompleted;
+            bool streamActivelySkipping = streamLive && (
+                decompressed < streamSrc!.RingStartOffset
+                || (activeReqs > 0 && (reopens > 0 || isSolidRow || decompressed <= streamSrc.PrefixCapacity)));
+
+            lock (_runLock)
+            {
+                if (!_activeIds.ContainsKey(item))
+                    continue;
+                bool completed = isArchivedActive
+                    ? _server!.IsTransferComplete(id, size)
+                    : IsDownloaded(rawServed, size);
+                if (completed)
                 {
                     if (++_activeIdle[item] >= 5)
                         done.Add(item);
@@ -3102,27 +4197,42 @@ public partial class LibraryView : UserControl
                 else
                 {
                     _activeIdle[item] = 0;
-                    if (delta == 0 && (DateTime.UtcNow - _activeSince[item]).TotalMinutes >= 30)
-                        giveUp.Add(item);
-                    else if (delta > 0)
+                    if (rawServed == 0 && (DateTime.UtcNow - _activeSince[item]).TotalMinutes >= 30)
                     {
-                        if (!_stallSince.TryGetValue(item, out var st) || st.Bytes != delta)
-                            _stallSince[item] = (DateTime.UtcNow, delta);
-                        else if ((DateTime.UtcNow - st.T).TotalMinutes >= 10)
-                            stalled.Add(item);
+                        if (!streamActivelySkipping && !(isArchivedActive && activeReqs > 0))
+                            giveUp.Add(item);
+                    }
+                    else if (rawServed > 0 || (isArchivedActive && activeReqs > 0))
+                    {
+                        var now = DateTime.UtcNow;
+                        if (!_stallSince.TryGetValue(item, out var st)
+                            || st.Bytes != rawServed
+                            || st.Decompressed != decompressed
+                            || st.PrefixFilled != prefixFilled
+                            || st.Reopens != reopens)
+                        {
+                            _stallSince[item] = (now, rawServed, decompressed, prefixFilled, reopens);
+                        }
+                        else if ((now - st.T).TotalMinutes >= 10)
+                        {
+                            if (streamActivelySkipping || (streamLive && streamSrc!.ActiveReaderCount > 0 && reopens > 0))
+                                _stallSince[item] = (now, rawServed, decompressed, prefixFilled, reopens);
+                            else
+                                stalled.Add(item);
+                        }
                     }
                 }
             }
             if (!done.Contains(item) && !giveUp.Contains(item) && !stalled.Contains(item))
             {
                 var row = item;
-                string rsp = delta == 0 ? "" : TrackRowSpeed(item, delta);
+                string rsp = rawServed == 0 ? "" : TrackRowSpeed(item, rawServed);
                 Post(() =>
                 {
-                    row.Percent = size <= 0 ? 100 : Math.Min(100, delta * 100.0 / size);
-                    row.Message = delta == 0
-                        ? "queued on console…"
-                        : $"{Program.FormatSize(delta)} / {Program.FormatSize(size)}" +
+                    row.Percent = size <= 0 ? 100 : Math.Min(100, shownDelta * 100.0 / size);
+                    row.Message = shownDelta == 0
+                        ? (streamActivelySkipping ? "seeking solid archive…" : "queued on console…")
+                        : $"{Program.FormatSize(shownDelta)} / {Program.FormatSize(size)}" +
                           (string.IsNullOrEmpty(rsp) ? "" : $" • {rsp}");
                 });
             }
@@ -3133,18 +4243,23 @@ public partial class LibraryView : UserControl
             PassiveProgressTick();
             return;
         }
+        var toRelease = new List<(string Id, bool Force)>();
         lock (_runLock)
         {
             foreach (var item in done.Concat(giveUp).Concat(stalled))
             {
-                _activeIds.Remove(item);
+                bool force = stalled.Contains(item);
+                if (_activeIds.Remove(item, out var rid))
+                    toRelease.Add((rid, force));
                 _activeIdle.Remove(item);
                 _activeSince.Remove(item);
                 _stallSince.Remove(item);
                 _speedSamples.Remove(item);
-                _stallSince.Remove(item);
+                _solidArchiveRows.Remove(item);
             }
         }
+        foreach (var (rid, force) in toRelease)
+            ReleaseArchiveLease(rid, force: force);
         foreach (var item in done)
         {
             var row = item;
@@ -3179,8 +4294,12 @@ public partial class LibraryView : UserControl
             remCount = _activeIds.Count;
             foreach (var kv in _activeIds)
             {
-                remSize += kv.Key.Game.SizeBytes;
-                remServed += Math.Min(_server!.ServedFor(kv.Value), kv.Key.Game.SizeBytes);
+                long rs = kv.Key.Game.SizeBytes;
+                remSize += rs;
+                long rv = _activeArchiveLeases.ContainsKey(kv.Value)
+                    ? _server!.UniqueBytesServedFor(kv.Value)
+                    : _server!.ServedFor(kv.Value);
+                remServed += rs > 0 ? Math.Min(rv, rs) : rv;
             }
         }
         UpdateEta(remCount, remSize, remServed);
@@ -3318,18 +4437,26 @@ public partial class LibraryView : UserControl
                     return;
             }
         }
-        if (!_registry.TryGetValue(id, out string? path) || string.IsNullOrEmpty(path))
-            return;
-        GameItem? g;
-        lock (_runLock)
+        GameItem? g = null;
+        if (_registry.TryGetValue(id, out string? path) && !string.IsNullOrEmpty(path))
         {
-            g = _all.FirstOrDefault(x => string.Equals(x.Path, path, StringComparison.OrdinalIgnoreCase));
+            lock (_runLock)
+            {
+                g = _all.FirstOrDefault(x => string.Equals(x.Path, path, StringComparison.OrdinalIgnoreCase));
+            }
+        }
+        if (g == null)
+        {
+            lock (_runLock)
+            {
+                _idGames.TryGetValue(id, out g);
+            }
         }
         if (g == null)
             return;
-        // Fresh byte counter for this console-initiated pull (the same id may
-        // have served an earlier attempt in this session).
-        _server.ResetServed(id);
+        // Fresh byte counter for this console-initiated pull (never wipe while requests are active).
+        if (_server.ActiveRequestsFor(id) == 0)
+            _server.ResetServed(id);
         var row = new QueueItem
         {
             Game = g,
@@ -3357,6 +4484,7 @@ public partial class LibraryView : UserControl
     /// progress bar, per-row speed, bottom speed/ETA, completion + stall.</summary>
     private void ConsoleRowsTick()
     {
+        EvictIdleCatalogSources();
         if (_consoleRows.Count == 0 || _server == null)
             return;
         var now = DateTime.UtcNow;
@@ -3371,36 +4499,45 @@ public partial class LibraryView : UserControl
                 finished.Add((row, id, false)); // removed by user / Clear done
                 continue;
             }
+            int activeReqs = _server.ActiveRequestsFor(id);
+            if (activeReqs > 0)
+                _consoleLastReq[id] = now;
+            bool isArchWeb;
+            lock (_runLock) isArchWeb = row.Game.IsArchived || _catalogArchiveSources.ContainsKey(id);
             long size = Math.Max(0, row.Game.SizeBytes);
-            long delta = Math.Max(0, _server.ServedFor(id));
-            long shown = size > 0 ? Math.Min(delta, size) : delta;
+            long rawServed = Math.Max(0, _server.ServedFor(id));
+            long covered = isArchWeb ? Math.Max(0, _server.UniqueBytesServedFor(id)) : rawServed;
+            long shown = size > 0 ? Math.Min(covered, size) : covered;
             totalSize += size;
             totalServed += shown;
             double speed = 0;
             if (_consoleSpeed.TryGetValue(row, out var prev))
             {
                 double dt = (now - prev.T).TotalSeconds;
-                long dd = delta - prev.Bytes;
+                long dd = rawServed - prev.Bytes;
                 if (dt >= 0.25 && dd >= 0)
                 {
                     speed = dd / dt;
-                    _consoleSpeed[row] = (now, delta);
+                    _consoleSpeed[row] = (now, rawServed);
                 }
             }
             else
             {
-                _consoleSpeed[row] = (now, delta);
+                _consoleSpeed[row] = (now, rawServed);
             }
             string spd = speed > 0.5 ? FormatSpeed(speed) : "";
             row.State = "console pulling";
-            row.Percent = size <= 0 ? 0 : Math.Min(100, delta * 100.0 / size);
+            row.Percent = size <= 0 ? 0 : Math.Min(100, shown * 100.0 / size);
             row.Speed = spd;
-            if (delta > 0 && size > 0)
+            if (shown > 0 && size > 0)
                 row.Message = $"{Program.FormatSize(shown)} / {Program.FormatSize(size)}" +
                     (spd.Length > 0 ? " • " + spd : "") + " • web";
             else
                 row.Message = "console is pulling (web)…";
-            if (IsDownloaded(delta, size))
+            bool webDone = isArchWeb
+                ? _server.IsTransferComplete(id, size)
+                : (activeReqs == 0 && IsDownloaded(rawServed, size));
+            if (webDone)
             {
                 int idle = _consoleIdle.TryGetValue(row, out var iv) ? iv + 1 : 1;
                 _consoleIdle[row] = idle;
@@ -3410,8 +4547,8 @@ public partial class LibraryView : UserControl
             else
             {
                 _consoleIdle[row] = 0;
-                bool recent = _consoleLastReq.TryGetValue(id, out var lastReq) &&
-                    (now - lastReq).TotalSeconds < 60;
+                bool recent = activeReqs > 0 ||
+                    (_consoleLastReq.TryGetValue(id, out var lastReq) && (now - lastReq).TotalSeconds < 60);
                 if (!recent)
                     finished.Add((row, id, false));
             }
@@ -3419,11 +4556,18 @@ public partial class LibraryView : UserControl
         string? doneTitle = null, failTitle = null;
         foreach (var (row, id, ok) in finished)
         {
+            if (_server.ActiveRequestsFor(id) > 0)
+                continue;
             _consoleRows.Remove(id);
             _consoleRowIds.Remove(row);
             _consoleSpeed.Remove(row);
             _consoleIdle.Remove(row);
             _consoleLastReq.Remove(id);
+            ReleaseArchiveLease(id, force: false);
+            bool activeSendId;
+            lock (_runLock) activeSendId = _activeIds.Values.Contains(id);
+            if (ok && !activeSendId)
+                _server.ResetServed(id);
             if (!_m.Queue.Contains(row))
                 continue;
             if (ok)
@@ -3472,16 +4616,33 @@ public partial class LibraryView : UserControl
         // Finite timeout so a stalled request surfaces as retry/fail
         // instead of hanging the queue at 0% forever.
         using var client = new ReceiverClient(_m.PsIp, timeoutSeconds: 60);
-        using var mgr = new TransferManager(client, settings.ChunkSize);
+        using var mgr = new TransferManager(client, settings.ChunkSize)
+        {
+            TempDirectory = settings.GetEffectiveTempDir(),
+            ExtractArchiveToTemp = settings.ExtractArchiveToTemp,
+        };
         string remoteBase = _m.RemoteDir.TrimEnd('/');
         foreach (var q in files)
         {
             string leaf = TitleIdOf(q.Game);
             if (string.IsNullOrWhiteSpace(leaf))
-                leaf = Path.GetFileName(q.Game.Path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                leaf = q.Game.IsArchived
+                    ? q.Game.DisplayFileName
+                    : Path.GetFileName(q.Game.Path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
             string remote = remoteBase + "/" + leaf;
             if (q.Game.IsFolder)
                 mgr.EnqueueFolder(q.Game.Path, remote);
+            else if (q.Game.IsArchived)
+            {
+                var volumes = q.Game.ArchiveVolumes is { Count: > 0 }
+                    ? q.Game.ArchiveVolumes
+                    : ArchiveVolumeResolver.ResolveVolumes(q.Game.ArchivePath).Volumes;
+                var kind = ArchiveVolumeResolver.DetectKindFromPath(q.Game.ArchivePath);
+                var entryRef = new ArchiveEntryRef(q.Game.ArchivePath, q.Game.ArchiveEntryKey, kind, volumes);
+                _passwords.TryGet(q.Game.ArchivePath, out var pwd);
+                mgr.EnqueueArchiveEntry(entryRef, q.Game.SizeBytes, remote, pwd,
+                    settings.ExtractArchiveToTemp ? EnsureCacheManager(settings) : null);
+            }
             else
                 mgr.EnqueueFile(q.Game.Path, remote);
             var qi = q;
@@ -3521,16 +4682,20 @@ public partial class LibraryView : UserControl
                     TransferState.Skipped => "sent",
                     TransferState.Failed => "failed",
                     TransferState.Cancelled => "failed",
+                    TransferState.Extracting => "extracting",
                     _ => "sending",
                 };
                 qi.Message = ti.State switch
                 {
                     TransferState.Done => "done",
                     TransferState.Skipped => "already there",
+                    TransferState.Extracting => $"extracting {ti.ExtractPercent:F0}% ({Program.FormatSize(ti.ExtractedBytes)} / {Program.FormatSize(ti.Size)})",
                     TransferState.Active => $"{ti.Percent:F0}% ({Program.FormatSize(ti.Sent)} / {Program.FormatSize(ti.Size)})",
                     _ => ti.Message,
                 };
-                if (ti.State == TransferState.Active)
+                if (ti.State == TransferState.Extracting)
+                    qi.Percent = ti.ExtractPercent;
+                else if (ti.State == TransferState.Active)
                     qi.Percent = ti.Percent;
                 else if (ti.State is TransferState.Done or TransferState.Skipped)
                     qi.Percent = 100;

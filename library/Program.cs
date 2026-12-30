@@ -19,6 +19,7 @@ internal static class Program
     public static int Main(string[] args)
     {
         LoopDPI.Core.UpdateService.CleanupOldBinary();
+        LoopDPI.Core.ArchiveCacheManager.CleanupOrphans(LoopDPI.Core.AppSettings.Load().GetEffectiveTempDir());
         foreach (var a in args)
             if (a.Equals("--first-install", StringComparison.OrdinalIgnoreCase))
                 ForceAbout = true;

@@ -144,8 +144,18 @@ public static class Ps4Installer
     /// (raw gives BGFT 0x80990033). packageDigest is the real PKG header
     /// digest (CNT+0xFE0), like DPI's PKGInfo.Digest.
     /// </summary>
-    public static int SplitCount(long fileSize) =>
-        fileSize >= 1L << 30 ? 4 : fileSize >= 256L << 20 ? 2 : 1;
+    public const long MaxPieceSizeBytes = 4L << 30;
+    public const int MaxSplitPieces = 16;
+
+    public static int SplitCount(long fileSize)
+    {
+        if (fileSize <= 0)
+            return 1;
+        int baseline = fileSize >= (1L << 30) ? 4 : fileSize >= (256L << 20) ? 2 : 1;
+        long minForMaxPiece = (fileSize + MaxPieceSizeBytes - 1) / MaxPieceSizeBytes;
+        int needed = minForMaxPiece > MaxSplitPieces ? MaxSplitPieces : (int)minForMaxPiece;
+        return Math.Clamp(Math.Max(baseline, needed), 1, MaxSplitPieces);
+    }
 
     public static string BuildManifest(string fileUrl, long fileSize, string digest = "")
         => BuildManifest(_ => fileUrl, fileSize, 1, digest);

@@ -14,8 +14,10 @@
     <views:Ps5ImageBackgroundConverter x:Key="Ps5ImgBg"/>
     <views:SelectedBorderConverter x:Key="SelBorder"/>
     <views:FormatBadgeConverter x:Key="FormatBadge"/>
+    <views:ArchiveBadgeConverter x:Key="ArchiveBadge"/>
     <views:SentRowBackgroundConverter x:Key="SentRowBg"/>
     <views:SentStateTextConverter x:Key="SentStateFg"/>
+    <views:QueueStateBrushConverter x:Key="QueueStateFg"/>
   </UserControl.Resources>
   <Design.DataContext>
     <vm:LibraryViewModel/>
@@ -264,6 +266,10 @@
                                 Padding="6,2" IsVisible="{Binding IsImage}">
                           <TextBlock Text="{Binding FormatLabel}" FontSize="9.5" FontWeight="Bold" Foreground="#1A1208"/>
                         </Border>
+                        <Border Background="{Binding ArchiveBadgeLabel, Converter={StaticResource ArchiveBadge}}" CornerRadius="6"
+                                Padding="6,2" IsVisible="{Binding IsArchived}" ToolTip.Tip="{Binding OriginTooltip}">
+                          <TextBlock Text="{Binding ArchiveBadgeLabel}" FontSize="9.5" FontWeight="Bold" Foreground="#18181B"/>
+                        </Border>
                         <Button Name="LinkBtn" Content="{Binding FamilyCount, StringFormat='🔗×{0}'}"
                                 IsVisible="{Binding HasFamily}" ToolTip.Tip="{Binding FamilyTip}"
                                 Padding="7,2" MinHeight="0" FontSize="9.5" FontWeight="Bold"
@@ -357,7 +363,7 @@
                       <Grid RowDefinitions="Auto,Auto">
                         <Grid ColumnDefinitions="*,Auto">
                           <TextBlock Text="{Binding State}" FontSize="11" FontWeight="SemiBold"
-                                     Foreground="{Binding IsSent, Converter={StaticResource SentStateFg}}"
+                                     Foreground="{Binding State, Converter={StaticResource QueueStateFg}}"
                                      VerticalAlignment="Center"/>
                           <TextBlock Grid.Column="1" Text="{Binding Speed}" FontSize="11.5" FontWeight="Bold"
                                      Foreground="#4FD1A1" VerticalAlignment="Center" Margin="8,0,0,0"/>
@@ -367,7 +373,7 @@
                                    ToolTip.Tip="{Binding Message}"/>
                       </Grid>
                       <ProgressBar Minimum="0" Maximum="100" Value="{Binding Percent}" Height="5" CornerRadius="3"
-                                   Foreground="{Binding IsSent, Converter={StaticResource SentStateFg}}"
+                                   Foreground="{Binding State, Converter={StaticResource QueueStateFg}}"
                                    Background="#141416"/>
                       <Grid ColumnDefinitions="*,Auto,Auto,Auto,Auto,Auto" Margin="0,2,0,0">
                         <Button Grid.Column="1" Name="BtnPause" Content="{Binding PauseText}"
@@ -404,7 +410,7 @@
     <!-- status bar -->
     <Border Grid.Row="4" Name="StatusBar" Background="#D91C1C1F" BorderBrush="#14FFFFFF"
             BorderThickness="0,1,0,0" Padding="18,8">
-      <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto,Auto">
+      <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto,Auto,Auto">
         <Ellipse Grid.Column="0" Width="8" Height="8" Fill="#4FD1A1" VerticalAlignment="Center" Margin="0,0,9,0"/>
         <TextBlock Grid.Column="1" Text="{Binding Status}" FontSize="11" Foreground="#D4D4D8"
                    VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
@@ -412,10 +418,12 @@
                    Foreground="#A1A1AA" VerticalAlignment="Center"/>
         <TextBlock Grid.Column="3" Text="{Binding SpeedText}" Margin="12,0,0,0" FontSize="11.5"
                    FontWeight="Bold" Foreground="#4FD1A1" VerticalAlignment="Center"/>
-        <Button Grid.Column="4" Content="Guide" Name="BtnGuide" Classes="ghost small" Margin="10,0,0,0"
+        <Button Grid.Column="4" Content="Settings" Name="BtnSettings" Classes="ghost small" Margin="10,0,0,0"
+                ToolTip.Tip="Archive streaming &amp; temp extraction cache settings"/>
+        <Button Grid.Column="5" Content="Guide" Name="BtnGuide" Classes="ghost small" Margin="6,0,0,0"
                 ToolTip.Tip="Setup manual"/>
-        <Button Grid.Column="5" Content="Check updates" Name="BtnUpdate" Classes="ghost small" Margin="6,0,0,0"/>
-        <Button Grid.Column="6" Content="♥ About" Name="BtnAbout" Classes="ghost small" Margin="6,0,0,0"
+        <Button Grid.Column="6" Content="Check updates" Name="BtnUpdate" Classes="ghost small" Margin="6,0,0,0"/>
+        <Button Grid.Column="7" Content="♥ About" Name="BtnAbout" Classes="ghost small" Margin="6,0,0,0"
                 ToolTip.Tip="About PKG Sender — support links"/>
       </Grid>
     </Border>
