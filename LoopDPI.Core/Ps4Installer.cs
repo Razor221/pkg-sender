@@ -145,7 +145,7 @@ public static class Ps4Installer
     /// digest (CNT+0xFE0), like DPI's PKGInfo.Digest.
     /// </summary>
     public const long MaxPieceSizeBytes = 4L << 30;
-    public const int MaxSplitPieces = 16;
+    public const int MaxSplitPieces = 32;
 
     public static int SplitCount(long fileSize)
     {
@@ -162,7 +162,7 @@ public static class Ps4Installer
 
     public static string BuildManifest(Func<int, string> urlFor, long fileSize, int pieces, string digest = "")
     {
-        pieces = Math.Clamp(pieces, 1, 16);
+        pieces = Math.Clamp(pieces, 1, MaxSplitPieces);
         string dg = (digest ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"");
         var sb = new StringBuilder("{\"originalFileSize\":" + fileSize);
         sb.Append(",\"packageDigest\":\"").Append(dg).Append('"');

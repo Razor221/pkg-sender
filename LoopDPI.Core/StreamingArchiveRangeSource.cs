@@ -35,21 +35,24 @@ public sealed class StreamingBackpressureException : IOException
 /// Uses:
 /// 1) A lazy-allocated pinned RAM prefix (default 16 MiB) so PS4 header/digest/icon
 ///    probes and offset-0 restarts never reset decompression.
-/// 2) A bounded rolling RAM ring buffer (default 48 MiB) with lazy eviction and
-///    backpressure so memory stays bounded (&lt;100 MiB total) while keeping recent
-///    retry history cached behind the slowest reader.
+/// 2) A bounded rolling RAM ring buffer (default 64 MiB: 48 MiB read-ahead + 16 MiB
+///    retry history reserve) with lazy eviction and backpressure so memory stays
+///    bounded (&lt;100 MiB total) while keeping recent retry history cached behind
+///    the slowest reader.
 /// 3) Generation-guarded transparent reopen + fast-forward on backward seeks behind
 ///    the ring window and bounded recovery from transient I/O errors.
 /// </summary>
 public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
 {
     public const int DefaultPrefixCapacity = 16 * 1024 * 1024;
-    public const int DefaultRingCapacity = 48 * 1024 * 1024;
+    public const int DefaultRingCapacity = 64 * 1024 * 1024;
     public const long DefaultMaxForwardSkipBytes = 64L * 1024 * 1024;
+    public const long DefaultSingleReaderForwardSkipBytes = 1L << 30;
 
     private const int PrefixBlockSize = 64 * 1024;
     private const int DecompressChunkSize = 64 * 1024;
     private const int MaxTransientRetries = 3;
+    private const long LastReaderPinMs = 15_000;
 
     private readonly ArchiveEntryRef _entry;
     private readonly string? _password;
@@ -57,6 +60,7 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
     private readonly int _prefixCapacity;
     private readonly int _ringCapacity;
     private readonly long _maxForwardSkipBytes;
+    private readonly long _singleReaderForwardSkipBytes;
     private readonly bool _isMultiVolume;
 
     private readonly object _sync = new();
@@ -67,6 +71,7 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
     private long _ringStart;
     private long _writtenBytes;
     private long _lastReaderPosition = -1;
+    private long _lastReaderUnregisteredTickMs = -1;
 
     private readonly List<ReaderState> _activeReaders = new();
     private readonly CancellationTokenSource _disposeCts = new();
@@ -80,8 +85,10 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
     private long _reopenTargetOffset;
     private bool _eof;
     private Exception? _error;
+    private Exception? _recoveringError;
     private int _transientRetryCount;
     private long _lastErrorStreamPos = -1;
+    private long _workerProgressBytes;
     private bool _disposed;
     private int _reopenCount;
 
@@ -92,6 +99,7 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
 
     private sealed class ReaderState
     {
+        public long InitialPosition;
         public long Position;
         public bool ConsumedFromRingStart;
         public bool IsDisposed;
@@ -103,7 +111,8 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
         string? password = null,
         int prefixCapacityBytes = DefaultPrefixCapacity,
         int ringCapacityBytes = DefaultRingCapacity,
-        long maxForwardSkipBytes = DefaultMaxForwardSkipBytes)
+        long maxForwardSkipBytes = DefaultMaxForwardSkipBytes,
+        long? singleReaderForwardSkipBytes = null)
     {
         _entry = entry ?? throw new ArgumentNullException(nameof(entry));
         if (uncompressedLength < 0)
@@ -114,12 +123,16 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
             throw new ArgumentOutOfRangeException(nameof(ringCapacityBytes));
         if (maxForwardSkipBytes <= 0)
             throw new ArgumentOutOfRangeException(nameof(maxForwardSkipBytes));
+        if (singleReaderForwardSkipBytes.HasValue && singleReaderForwardSkipBytes.Value <= 0)
+            throw new ArgumentOutOfRangeException(nameof(singleReaderForwardSkipBytes));
 
         _length = uncompressedLength;
         _password = password;
         _prefixCapacity = (int)Math.Min(uncompressedLength, prefixCapacityBytes);
         _ringCapacity = ringCapacityBytes;
         _maxForwardSkipBytes = maxForwardSkipBytes;
+        _singleReaderForwardSkipBytes = singleReaderForwardSkipBytes
+            ?? Math.Max(maxForwardSkipBytes, DefaultSingleReaderForwardSkipBytes);
         _ringStart = _prefixCapacity;
         _isMultiVolume = entry.VolumePaths.Count > 1;
     }
@@ -131,10 +144,13 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
     public long PrefixFilledBytes => Volatile.Read(ref _prefixFilled);
     public long RingStartOffset => Volatile.Read(ref _ringStart);
     public long BytesDecompressed => Volatile.Read(ref _writtenBytes);
+    public long WorkerProgressBytes => Volatile.Read(ref _workerProgressBytes);
     public int ReopenCount => Volatile.Read(ref _reopenCount);
     public bool IsCompleted => Volatile.Read(ref _eof);
     public Exception? Error { get { lock (_sync) return _error; } }
     public int ActiveReaderCount { get { lock (_sync) return _activeReaders.Count; } }
+
+    private long GetHistoryReserve() => Math.Min(16L * 1024 * 1024, _ringCapacity / 4);
 
     /// <summary>
     /// Starts decompression and waits until the pinned RAM prefix is filled up to
@@ -158,14 +174,14 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
             while (true)
             {
                 Task? waitTask = null;
-                long reopenTarget = -1;
+                Task? reopenTask = null;
                 lock (_sync)
                 {
                     if (_disposed)
                         return;
                     if (_error != null)
                     {
-                        if (!TryScheduleTransientRecoveryLocked(_prefixFilled, out reopenTarget))
+                        if (!TryScheduleTransientRecoveryLocked(_prefixFilled, out reopenTask))
                             throw new IOException(_error.Message, _error);
                     }
                     else if (_eof || _prefixFilled >= target)
@@ -179,9 +195,8 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
                     }
                 }
 
-                if (reopenTarget >= 0)
+                if (reopenTask != null)
                 {
-                    Task reopenTask = EnsureReopenAsync(reopenTarget);
                     await reopenTask.WaitAsync(linked.Token).ConfigureAwait(false);
                     continue;
                 }
@@ -218,19 +233,25 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
             if (offset >= _prefixCapacity)
             {
                 long minActive = GetMinActiveRingReaderLocked();
-                if (minActive != long.MaxValue && offset >= minActive + _ringCapacity && offset >= _writtenBytes)
+                if (minActive != long.MaxValue)
                 {
-                    throw new StreamingBackpressureException(
-                        offset,
-                        $"Seek to {offset} is beyond the active ring window pinned by reader at {minActive}.");
+                    long pinnedFloor = Math.Max(_prefixCapacity, Math.Min(minActive, _writtenBytes) - GetHistoryReserve());
+                    long maxWindowEnd = pinnedFloor + _ringCapacity;
+                    if (offset >= maxWindowEnd && offset >= _writtenBytes)
+                    {
+                        throw new StreamingBackpressureException(
+                            offset,
+                            $"Seek to {offset} is beyond the active ring window pinned by reader at {minActive}.");
+                    }
                 }
 
                 long baseline = _reopenInProgress ? _reopenTargetOffset : _writtenBytes;
-                if (offset > baseline + _maxForwardSkipBytes)
+                long skipBudget = _activeReaders.Count > 0 ? _maxForwardSkipBytes : _singleReaderForwardSkipBytes;
+                if (offset > baseline + skipBudget)
                 {
                     throw new StreamingBackpressureException(
                         offset,
-                        $"Seek to {offset} exceeds forward-skip budget ({_maxForwardSkipBytes} bytes ahead of {baseline}).");
+                        $"Seek to {offset} exceeds forward-skip budget ({skipBudget} bytes ahead of {baseline}).");
                 }
             }
 
@@ -272,7 +293,7 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
 
     private void RunDecompressor(long startRingAt, long gen, bool isReopen, CancellationToken ct)
     {
-        var ownedStreams = new List<Stream>(_entry.VolumePaths.Count);
+        var ownedDisposables = new List<IDisposable>(_entry.VolumePaths.Count + 2);
         IArchive? archive = null;
         IReader? solidReader = null;
         Stream? entryStream = null;
@@ -284,7 +305,7 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
         try
         {
             archive = ArchiveReader.OpenArchiveForVolumes(
-                _entry.Kind, _entry.VolumePaths, _isMultiVolume, _password, ownedStreams);
+                _entry.Kind, _entry.VolumePaths, _isMultiVolume, _password, ownedDisposables, ct);
             Stream rawEntryStream;
             (rawEntryStream, solidReader) = ArchiveReader.OpenEntryStream(archive, _entry.EntryKey, ct);
             entryStream = EntryStreamFilter != null ? EntryStreamFilter(rawEntryStream) : rawEntryStream;
@@ -294,6 +315,7 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
                 int read = entryStream.Read(buf, 0, buf.Length);
                 if (read <= 0)
                     break;
+                Interlocked.Add(ref _workerProgressBytes, read);
 
                 int bufOff = 0;
                 int bufRem = read;
@@ -424,9 +446,9 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
             try { entryStream?.Dispose(); } catch { }
             try { solidReader?.Dispose(); } catch { }
             try { archive?.Dispose(); } catch { }
-            foreach (var s in ownedStreams)
+            for (int i = ownedDisposables.Count - 1; i >= 0; i--)
             {
-                try { s.Dispose(); } catch { }
+                try { ownedDisposables[i].Dispose(); } catch { }
             }
         }
     }
@@ -461,7 +483,10 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
             if (!_reopenInProgress && streamPos + count > _writtenBytes)
                 _writtenBytes = streamPos + count;
             if (streamPos + count > _lastErrorStreamPos)
+            {
                 _transientRetryCount = 0;
+                _recoveringError = null;
+            }
             PulseDataLocked();
             return true;
         }
@@ -475,6 +500,7 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
         while (remaining > 0)
         {
             Task waitSpace;
+            int waitTimeoutMs = Timeout.Infinite;
             lock (_sync)
             {
                 if (_disposed || ct.IsCancellationRequested || gen != _workerGen)
@@ -510,33 +536,60 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
 
                     _writtenBytes += take;
                     if (_writtenBytes > _lastErrorStreamPos)
+                    {
                         _transientRetryCount = 0;
+                        _recoveringError = null;
+                    }
                     offset += take;
                     remaining -= take;
                     PulseDataLocked();
                     continue;
                 }
 
+                long minActive = GetMinActiveRingReaderLocked();
+                if (minActive != long.MaxValue
+                    && _lastReaderPosition >= _prefixCapacity
+                    && _lastReaderPosition < minActive
+                    && _lastReaderUnregisteredTickMs >= 0)
+                {
+                    long rem = LastReaderPinMs - (Environment.TickCount64 - _lastReaderUnregisteredTickMs);
+                    waitTimeoutMs = rem > 0 ? (int)Math.Min(rem + 10, int.MaxValue) : 1;
+                }
+
                 waitSpace = _spaceSignal.Task;
             }
 
-            waitSpace.Wait(ct);
+            if (waitTimeoutMs == Timeout.Infinite)
+                waitSpace.Wait(ct);
+            else
+                waitSpace.Wait(waitTimeoutMs, ct);
         }
     }
 
     private long ComputeSafeRingFloorLocked()
     {
-        long minReader = GetMinActiveRingReaderLocked();
-        if (minReader != long.MaxValue)
-            return Math.Min(minReader, _writtenBytes);
+        long historyReserve = GetHistoryReserve();
+        long minActive = GetMinActiveRingReaderLocked();
+        long pin = minActive;
 
-        // No active reader past the prefix right now: keep the last contiguous
-        // reader position pinned in the ring (or _prefixCapacity before any stream
-        // read started) so backpressure preserves resume/retry bytes.
-        if (_lastReaderPosition >= _prefixCapacity)
-            return Math.Min(_lastReaderPosition, _writtenBytes);
+        bool hasLastPin = _lastReaderPosition >= _prefixCapacity
+            && (minActive == long.MaxValue
+                || (_lastReaderUnregisteredTickMs >= 0
+                    && Environment.TickCount64 - _lastReaderUnregisteredTickMs < LastReaderPinMs));
+        if (hasLastPin)
+        {
+            // Yield the post-unregister pin if the slowest active reader is strictly beyond
+            // the window reachable from _lastReaderPosition (e.g., an admitted single-reader
+            // forward jump waiting in Branch 6), otherwise it would stall for up to 15 s.
+            long lastPinFloor = Math.Max(_prefixCapacity, Math.Min(_lastReaderPosition, _writtenBytes) - historyReserve);
+            if (minActive == long.MaxValue || minActive < lastPinFloor + _ringCapacity)
+                pin = Math.Min(pin, _lastReaderPosition);
+        }
 
-        return _prefixCapacity;
+        if (pin == long.MaxValue)
+            return _prefixCapacity;
+
+        return Math.Max(_prefixCapacity, Math.Min(pin, _writtenBytes) - historyReserve);
     }
 
     private static bool IsTransientIoError(Exception ex)
@@ -559,105 +612,117 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
         return true;
     }
 
-    private bool TryScheduleTransientRecoveryLocked(long resumePos, out long reopenTarget)
+    private bool TryScheduleTransientRecoveryLocked(long reopenTarget, out Task? reopenTask)
     {
-        if (_error != null && IsTransientIoError(_error) && _transientRetryCount < MaxTransientRetries)
+        if (_error == null || !IsTransientIoError(_error))
         {
-            _transientRetryCount++;
-            reopenTarget = Math.Max(_prefixCapacity, resumePos);
+            reopenTask = null;
+            return false;
+        }
+
+        if (ReferenceEquals(_error, _recoveringError) && _reopenInProgress && _reopenTask != null)
+        {
+            reopenTask = _reopenTask;
             return true;
         }
-        reopenTarget = -1;
-        return false;
+
+        if (_transientRetryCount >= MaxTransientRetries)
+        {
+            reopenTask = null;
+            return false;
+        }
+
+        _recoveringError = _error;
+        _transientRetryCount++;
+        reopenTask = EnsureReopenCoreLocked(Math.Max(_prefixCapacity, reopenTarget));
+        return true;
     }
 
-    private Task EnsureReopenAsync(long targetOffset)
+    private Task EnsureReopenCoreLocked(long targetOffset)
     {
-        lock (_sync)
+        if (_disposed)
+            return Task.CompletedTask;
+
+        if (_reopenInProgress && _reopenTask != null && _reopenTargetOffset <= targetOffset)
+            return _reopenTask;
+
+        var oldCts = _workerCts;
+        var oldWorker = _workerTask;
+        var prevReopen = _reopenTask;
+
+        // Cancel old worker synchronously BEFORE mutating ring/written state so it
+        // cannot observe reset indices while still running.
+        try { oldCts?.Cancel(); } catch { }
+        long gen = ++_workerGen;
+
+        _reopenInProgress = true;
+        _reopenTargetOffset = targetOffset;
+        _eof = false;
+        _error = null;
+        _ringStart = targetOffset;
+        _writtenBytes = Math.Min(_writtenBytes, _prefixFilled);
+        _lastReaderPosition = targetOffset >= _prefixCapacity ? targetOffset : -1;
+        _lastReaderUnregisteredTickMs = targetOffset >= _prefixCapacity ? Environment.TickCount64 : -1;
+        Interlocked.Increment(ref _reopenCount);
+
+        if (_disposeCtsDisposed)
         {
-            if (_disposed)
-                return Task.CompletedTask;
-
-            if (_reopenInProgress && _reopenTask != null && _reopenTargetOffset <= targetOffset)
-                return _reopenTask;
-
-            var oldCts = _workerCts;
-            var oldWorker = _workerTask;
-            var prevReopen = _reopenTask;
-
-            // Cancel old worker synchronously BEFORE mutating ring/written state so it
-            // cannot observe reset indices while still running.
-            try { oldCts?.Cancel(); } catch { }
-            long gen = ++_workerGen;
-
-            _reopenInProgress = true;
-            _reopenTargetOffset = targetOffset;
-            _eof = false;
-            _error = null;
-            _ringStart = targetOffset;
-            _writtenBytes = Math.Min(_writtenBytes, _prefixFilled);
-            _lastReaderPosition = targetOffset >= _prefixCapacity ? targetOffset : -1;
-            Interlocked.Increment(ref _reopenCount);
-
-            if (_disposeCtsDisposed)
-            {
-                _reopenInProgress = false;
-                PulseDataLocked();
-                PulseSpaceLocked();
-                return Task.CompletedTask;
-            }
-
-            CancellationTokenSource newCts;
-            try
-            {
-                newCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
-            }
-            catch (ObjectDisposedException)
-            {
-                _reopenInProgress = false;
-                PulseDataLocked();
-                PulseSpaceLocked();
-                return Task.CompletedTask;
-            }
-
-            _workerCts = newCts;
+            _reopenInProgress = false;
             PulseDataLocked();
             PulseSpaceLocked();
-
-            // Never schedule with a caller's per-read CancellationToken: a cancelled
-            // caller must not abort the shared reopen and strand _reopenInProgress = true.
-            _reopenTask = Task.Run(async () =>
-            {
-                try
-                {
-                    if (prevReopen != null)
-                    {
-                        try { await prevReopen.ConfigureAwait(false); } catch { }
-                    }
-                    if (oldWorker != null)
-                    {
-                        try { await oldWorker.ConfigureAwait(false); } catch { }
-                    }
-                }
-                finally
-                {
-                    try { oldCts?.Dispose(); } catch { }
-                }
-
-                lock (_sync)
-                {
-                    if (_disposed || newCts.IsCancellationRequested || gen != _workerGen)
-                        return;
-                    _workerTask = Task.Factory.StartNew(
-                        () => RunDecompressor(startRingAt: targetOffset, gen, isReopen: true, newCts.Token),
-                        newCts.Token,
-                        TaskCreationOptions.LongRunning,
-                        TaskScheduler.Default);
-                }
-            }, CancellationToken.None);
-
-            return _reopenTask;
+            return Task.CompletedTask;
         }
+
+        CancellationTokenSource newCts;
+        try
+        {
+            newCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+        }
+        catch (ObjectDisposedException)
+        {
+            _reopenInProgress = false;
+            PulseDataLocked();
+            PulseSpaceLocked();
+            return Task.CompletedTask;
+        }
+
+        _workerCts = newCts;
+        PulseDataLocked();
+        PulseSpaceLocked();
+
+        // Never schedule with a caller's per-read CancellationToken: a cancelled
+        // caller must not abort the shared reopen and strand _reopenInProgress = true.
+        _reopenTask = Task.Run(async () =>
+        {
+            try
+            {
+                if (prevReopen != null)
+                {
+                    try { await prevReopen.ConfigureAwait(false); } catch { }
+                }
+                if (oldWorker != null)
+                {
+                    try { await oldWorker.ConfigureAwait(false); } catch { }
+                }
+            }
+            finally
+            {
+                try { oldCts?.Dispose(); } catch { }
+            }
+
+            lock (_sync)
+            {
+                if (_disposed || newCts.IsCancellationRequested || gen != _workerGen)
+                    return;
+                _workerTask = Task.Factory.StartNew(
+                    () => RunDecompressor(startRingAt: targetOffset, gen, isReopen: true, newCts.Token),
+                    newCts.Token,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default);
+            }
+        }, CancellationToken.None);
+
+        return _reopenTask;
     }
 
     private bool TryCreateLinkedTokenSource(CancellationToken ct, out CancellationTokenSource? linked)
@@ -687,6 +752,8 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
         lock (_sync)
         {
             _activeReaders.Add(state);
+            if (state.Position >= _prefixCapacity && state.Position >= _writtenBytes)
+                PulseSpaceLocked();
         }
     }
 
@@ -698,8 +765,11 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
             _activeReaders.Remove(state);
             // Do not jump _lastReaderPosition forward on isolated high-offset probes
             // that never consumed from the contiguous ring frontier.
-            if (state.ConsumedFromRingStart && state.Position >= _prefixCapacity && state.Position > _lastReaderPosition)
+            if (state.ConsumedFromRingStart && state.Position >= _prefixCapacity && state.Position >= _lastReaderPosition)
+            {
                 _lastReaderPosition = state.Position;
+                _lastReaderUnregisteredTickMs = Environment.TickCount64;
+            }
             PulseSpaceLocked();
         }
     }
@@ -817,7 +887,7 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
         {
             _owner = owner;
             _prefixOnly = prefixOnly;
-            _state = new ReaderState { Position = initialOffset };
+            _state = new ReaderState { InitialPosition = initialOffset, Position = initialOffset };
             if (!prefixOnly)
                 _owner.RegisterReader(_state);
         }
@@ -867,6 +937,11 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
 
             lock (_owner._sync)
             {
+                if (target != _state.Position)
+                {
+                    _state.InitialPosition = target;
+                    _state.ConsumedFromRingStart = false;
+                }
                 _state.Position = target;
                 _owner.PulseSpaceLocked();
             }
@@ -915,7 +990,7 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
                         linked.Token.ThrowIfCancellationRequested();
 
                         Task? waitTask = null;
-                        long reopenTarget = -1;
+                        Task? reopenTask = null;
 
                         lock (_owner._sync)
                         {
@@ -944,7 +1019,7 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
                             {
                                 if (_owner._error != null)
                                 {
-                                    if (!_owner.TryScheduleTransientRecoveryLocked(pos, out reopenTarget))
+                                    if (!_owner.TryScheduleTransientRecoveryLocked(pos, out reopenTask))
                                         throw new IOException(_owner._error.Message, _owner._error);
                                 }
                                 else if (_owner._eof)
@@ -965,12 +1040,32 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
                             else if (pos >= _owner._ringStart && pos < _owner._writtenBytes)
                             {
                                 long contiguousEdge = Math.Max(_owner._ringStart, _owner._lastReaderPosition);
-                                if (pos <= contiguousEdge)
-                                    _state.ConsumedFromRingStart = true;
-
                                 int got = _owner.CopyFromRingLocked(pos, buffer.Span[..want]);
-                                _state.Position = pos + got;
-                                _owner.PulseSpaceLocked();
+                                long newPos = pos + got;
+                                _state.Position = newPos;
+
+                                bool startedContiguous = _state.InitialPosition <= contiguousEdge;
+                                bool sustained = newPos - _state.InitialPosition >= 1024L * 1024;
+                                if (pos <= contiguousEdge
+                                    || (_owner._ringStart > _owner._prefixCapacity
+                                        && (_owner._lastReaderPosition < _owner._prefixCapacity || startedContiguous || sustained))
+                                    || sustained)
+                                {
+                                    _state.ConsumedFromRingStart = true;
+                                }
+
+                                // Clear/advance post-unregister pin as soon as a contiguous reader consumes past it
+                                // so open-ended readers can never stall or deadlock.
+                                if (_state.ConsumedFromRingStart
+                                    && _owner._lastReaderPosition >= _owner._prefixCapacity
+                                    && newPos > _owner._lastReaderPosition)
+                                {
+                                    _owner._lastReaderPosition = newPos;
+                                    _owner._lastReaderUnregisteredTickMs = -1;
+                                }
+
+                                if (_state.ConsumedFromRingStart)
+                                    _owner.PulseSpaceLocked();
                                 return got;
                             }
                             // 5) Rare backward seek behind the ring window -> trigger transparent reopen.
@@ -978,12 +1073,12 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
                             {
                                 if (_owner._error != null)
                                 {
-                                    if (!_owner.TryScheduleTransientRecoveryLocked(pos, out reopenTarget))
+                                    if (!_owner.TryScheduleTransientRecoveryLocked(pos, out reopenTask))
                                         throw new IOException(_owner._error.Message, _owner._error);
                                 }
                                 else
                                 {
-                                    reopenTarget = pos;
+                                    reopenTask = _owner.EnsureReopenCoreLocked(pos);
                                 }
                             }
                             // 6) Ahead of decompressor -> wait for new bytes (or EOF/error).
@@ -991,7 +1086,8 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
                             {
                                 if (_owner._error != null)
                                 {
-                                    if (!_owner.TryScheduleTransientRecoveryLocked(pos, out reopenTarget))
+                                    long recoveryTarget = Math.Max(_owner._prefixCapacity, Math.Min(pos, _owner._ringStart));
+                                    if (!_owner.TryScheduleTransientRecoveryLocked(recoveryTarget, out reopenTask))
                                         throw new IOException(_owner._error.Message, _owner._error);
                                 }
                                 else if (_owner._eof)
@@ -1000,14 +1096,15 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
                                 }
                                 else
                                 {
+                                    if (_owner._writtenBytes - _owner._ringStart >= _owner._ringCapacity)
+                                        _owner.PulseSpaceLocked();
                                     waitTask = _owner._dataSignal.Task;
                                 }
                             }
                         }
 
-                        if (reopenTarget >= 0)
+                        if (reopenTask != null)
                         {
-                            Task reopenTask = _owner.EnsureReopenAsync(reopenTarget);
                             await reopenTask.WaitAsync(linked.Token).ConfigureAwait(false);
                             continue;
                         }

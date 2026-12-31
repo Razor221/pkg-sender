@@ -9,7 +9,8 @@ namespace LoopDPI.Core;
 /// </summary>
 public sealed class ArchivePasswordStore
 {
-    private readonly ConcurrentDictionary<string, string> _passwords = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _passwords = new(
+        OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
 
     private static string NormalizeKey(string archivePath)
     {

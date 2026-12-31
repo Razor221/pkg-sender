@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using SharpCompress.Archives;
 using SharpCompress.Archives.Rar;
 using SharpCompress.Archives.SevenZip;
@@ -12,6 +13,315 @@ using SharpCompress.Common;
 using SharpCompress.Readers;
 
 namespace LoopDPI.Core;
+
+/// <summary>
+/// Bounded LRU pool of open read-only <see cref="FileStream"/> handles shared across
+/// all <see cref="LazyFileStream"/> volume wrappers for one archive open.
+/// </summary>
+internal sealed class LazyFileHandlePool : IDisposable
+{
+    public const int DefaultMaxOpenHandles = 12;
+
+    private readonly object _lock = new();
+    private readonly LinkedList<LazyFileStream> _lru = new();
+    private int _maxObservedOpenHandles;
+    private bool _disposed;
+
+    public int MaxOpenHandles { get; }
+
+    public int OpenHandleCount
+    {
+        get
+        {
+            lock (_lock)
+                return _lru.Count;
+        }
+    }
+
+    public int MaxObservedOpenHandles => Volatile.Read(ref _maxObservedOpenHandles);
+
+    public LazyFileHandlePool(int maxOpenHandles = DefaultMaxOpenHandles)
+    {
+        if (maxOpenHandles < 1)
+            throw new ArgumentOutOfRangeException(nameof(maxOpenHandles));
+        MaxOpenHandles = maxOpenHandles;
+    }
+
+    internal FileStream Acquire(LazyFileStream owner)
+    {
+        FileStream[]? toClose = null;
+        FileStream fs;
+        lock (_lock)
+        {
+            if (_disposed)
+                throw new ObjectDisposedException(nameof(LazyFileHandlePool));
+
+            owner.InUseCount++;
+            if (owner.UnderlyingHandle != null)
+            {
+                if (owner.LruNode != null)
+                {
+                    _lru.Remove(owner.LruNode);
+                    _lru.AddFirst(owner.LruNode);
+                }
+                return owner.UnderlyingHandle;
+            }
+
+            List<FileStream>? evicted = null;
+            if (_lru.Count >= MaxOpenHandles)
+            {
+                var node = _lru.Last;
+                while (node != null && _lru.Count >= MaxOpenHandles)
+                {
+                    var prev = node.Previous;
+                    var cand = node.Value;
+                    if (!ReferenceEquals(cand, owner) && cand.InUseCount == 0 && cand.UnderlyingHandle != null)
+                    {
+                        _lru.Remove(node);
+                        cand.LruNode = null;
+                        (evicted ??= new List<FileStream>()).Add(cand.UnderlyingHandle);
+                        cand.UnderlyingHandle = null;
+                    }
+                    node = prev;
+                }
+            }
+            toClose = evicted?.ToArray();
+
+            try
+            {
+                fs = new FileStream(owner.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                    128 * 1024, FileOptions.RandomAccess);
+            }
+            catch
+            {
+                owner.InUseCount--;
+                throw;
+            }
+
+            owner.UnderlyingHandle = fs;
+            owner.LruNode = _lru.AddFirst(owner);
+            int cur = _lru.Count;
+            if (cur > _maxObservedOpenHandles)
+                Volatile.Write(ref _maxObservedOpenHandles, cur);
+        }
+
+        if (toClose != null)
+        {
+            foreach (var old in toClose)
+            {
+                try { old.Dispose(); } catch { }
+            }
+        }
+        return fs;
+    }
+
+    internal void Release(LazyFileStream owner)
+    {
+        lock (_lock)
+        {
+            if (owner.InUseCount > 0)
+                owner.InUseCount--;
+        }
+    }
+
+    internal void CloseStream(LazyFileStream owner)
+    {
+        FileStream? fs;
+        lock (_lock)
+        {
+            fs = owner.UnderlyingHandle;
+            owner.UnderlyingHandle = null;
+            if (owner.LruNode != null)
+            {
+                _lru.Remove(owner.LruNode);
+                owner.LruNode = null;
+            }
+        }
+        try { fs?.Dispose(); } catch { }
+    }
+
+    public void Dispose()
+    {
+        List<FileStream> toClose;
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            toClose = new List<FileStream>(_lru.Count);
+            foreach (var s in _lru)
+            {
+                if (s.UnderlyingHandle != null)
+                {
+                    toClose.Add(s.UnderlyingHandle);
+                    s.UnderlyingHandle = null;
+                }
+                s.LruNode = null;
+            }
+            _lru.Clear();
+        }
+        foreach (var fs in toClose)
+        {
+            try { fs.Dispose(); } catch { }
+        }
+    }
+}
+
+/// <summary>
+/// Seekable read-only stream wrapper that caches file length via <see cref="FileInfo"/>
+/// without opening an OS handle upfront, borrows handles from a bounded
+/// <see cref="LazyFileHandlePool"/>, and honours <see cref="CancellationToken"/> on every read.
+/// </summary>
+internal sealed class LazyFileStream : Stream
+{
+    private readonly LazyFileHandlePool _pool;
+    private readonly CancellationToken _ct;
+    private readonly long _length;
+    private long _position;
+    private bool _disposed;
+
+    internal string FilePath { get; }
+    internal FileStream? UnderlyingHandle { get; set; }
+    internal LinkedListNode<LazyFileStream>? LruNode { get; set; }
+    internal int InUseCount { get; set; }
+
+    public LazyFileStream(string path, LazyFileHandlePool pool, CancellationToken ct = default)
+    {
+        FilePath = path ?? throw new ArgumentNullException(nameof(path));
+        _pool = pool ?? throw new ArgumentNullException(nameof(pool));
+        _ct = ct;
+        _length = new FileInfo(path).Length;
+    }
+
+    public override bool CanRead => !_disposed;
+    public override bool CanSeek => !_disposed;
+    public override bool CanWrite => false;
+
+    public override long Length
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return _length;
+        }
+    }
+
+    public override long Position
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return _position;
+        }
+        set => Seek(value, SeekOrigin.Begin);
+    }
+
+    public override void Flush() { }
+
+    public override long Seek(long offset, SeekOrigin origin)
+    {
+        ThrowIfDisposed();
+        long target = origin switch
+        {
+            SeekOrigin.Begin => offset,
+            SeekOrigin.Current => _position + offset,
+            SeekOrigin.End => _length + offset,
+            _ => throw new ArgumentOutOfRangeException(nameof(origin)),
+        };
+        if (target < 0)
+            throw new ArgumentOutOfRangeException(nameof(offset), "Cannot seek before beginning of stream.");
+        _position = target;
+        return _position;
+    }
+
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        ValidateBufferArguments(buffer, offset, count);
+        return Read(buffer.AsSpan(offset, count));
+    }
+
+    public override int Read(Span<byte> buffer)
+    {
+        ThrowIfDisposed();
+        _ct.ThrowIfCancellationRequested();
+        if (buffer.Length == 0 || _position >= _length)
+            return 0;
+
+        FileStream fs = _pool.Acquire(this);
+        try
+        {
+            if (fs.Position != _position)
+                fs.Position = _position;
+            int got = fs.Read(buffer);
+            _position += got;
+            return got;
+        }
+        finally
+        {
+            _pool.Release(this);
+        }
+    }
+
+    public override int ReadByte()
+    {
+        Span<byte> single = stackalloc byte[1];
+        return Read(single) == 0 ? -1 : single[0];
+    }
+
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        ValidateBufferArguments(buffer, offset, count);
+        return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
+
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        _ct.ThrowIfCancellationRequested();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (buffer.Length == 0 || _position >= _length)
+            return 0;
+
+        using var linked = _ct.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(_ct, cancellationToken)
+            : null;
+        CancellationToken effectiveCt = linked?.Token ?? cancellationToken;
+
+        FileStream fs = _pool.Acquire(this);
+        try
+        {
+            if (fs.Position != _position)
+                fs.Position = _position;
+            int got = await fs.ReadAsync(buffer, effectiveCt).ConfigureAwait(false);
+            _position += got;
+            return got;
+        }
+        finally
+        {
+            _pool.Release(this);
+        }
+    }
+
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    private void ThrowIfDisposed()
+    {
+        if (_disposed)
+            throw new ObjectDisposedException(nameof(LazyFileStream));
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (!_disposed)
+        {
+            _disposed = true;
+            if (disposing)
+                _pool.CloseStream(this);
+        }
+        base.Dispose(disposing);
+    }
+}
 
 /// <summary>
 /// Pure-managed archive inspector backed by SharpCompress 0.50.12.
@@ -54,11 +364,11 @@ public static class ArchiveReader
                 resolution.MissingHint ?? "Archive volume(s) missing.");
         }
 
-        var ownedStreams = new List<Stream>(resolution.Volumes.Count);
+        var ownedDisposables = new List<IDisposable>(resolution.Volumes.Count + 2);
         IArchive? archive = null;
         try
         {
-            archive = OpenArchiveInternal(resolution, password, ownedStreams);
+            archive = OpenArchiveInternal(resolution, password, ownedDisposables, ct);
 
             var allEntries = archive.Entries.ToList();
             if (!archive.IsComplete)
@@ -342,6 +652,11 @@ public static class ArchiveReader
         {
             throw;
         }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            ct.ThrowIfCancellationRequested();
+            throw;
+        }
         catch (Exception ex) when (IsPasswordError(ex))
         {
             var status = string.IsNullOrEmpty(password)
@@ -393,9 +708,9 @@ public static class ArchiveReader
         finally
         {
             try { archive?.Dispose(); } catch { }
-            foreach (var s in ownedStreams)
+            for (int i = ownedDisposables.Count - 1; i >= 0; i--)
             {
-                try { s.Dispose(); } catch { }
+                try { ownedDisposables[i].Dispose(); } catch { }
             }
         }
     }
@@ -500,13 +815,14 @@ public static class ArchiveReader
         IReadOnlyList<string> volumes,
         bool isMultiVolume,
         string? password,
-        List<Stream> ownedStreams)
+        List<IDisposable> ownedDisposables,
+        CancellationToken ct = default)
     {
         string primary = kind == ArchiveKind.Zip
             ? volumes.FirstOrDefault(v => v.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) ?? volumes[0]
             : volumes[0];
         var resolution = new VolumeResolution(kind, primary, volumes, isMultiVolume, true);
-        return OpenArchiveInternal(resolution, password, ownedStreams);
+        return OpenArchiveInternal(resolution, password, ownedDisposables, ct);
     }
 
     /// <summary>
@@ -585,7 +901,15 @@ public static class ArchiveReader
             }
         }
 
-        return (targetEntry.OpenEntryStream(), null);
+        try
+        {
+            return (targetEntry.OpenEntryStream(), null);
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            ct.ThrowIfCancellationRequested();
+            throw;
+        }
     }
 
     internal static IArchiveEntry FindEntry(IArchive archive, string normalizedEntryKey)
@@ -608,20 +932,32 @@ public static class ArchiveReader
     private static IArchive OpenArchiveInternal(
         VolumeResolution resolution,
         string? password,
-        List<Stream> ownedStreams)
+        List<IDisposable> ownedDisposables,
+        CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
+
         var streamOpts = new ReaderOptions
         {
             Password = password,
             LeaveStreamOpen = true,
             DisableCheckIncomplete = resolution.IsMultiVolume,
         };
-        var fileOpts = new ReaderOptions
+
+        var pool = new LazyFileHandlePool();
+        ownedDisposables.Add(pool);
+
+        List<Stream> WrapVolumes(IEnumerable<string> paths)
         {
-            Password = password,
-            LeaveStreamOpen = false,
-            DisableCheckIncomplete = resolution.IsMultiVolume,
-        };
+            var streams = new List<Stream>(resolution.Volumes.Count);
+            foreach (var p in paths)
+            {
+                var wrapper = new LazyFileStream(p, pool, ct);
+                ownedDisposables.Add(wrapper);
+                streams.Add(wrapper);
+            }
+            return streams;
+        }
 
         switch (resolution.Kind)
         {
@@ -629,57 +965,63 @@ public static class ArchiveReader
             {
                 if (resolution.Volumes.Count == 1)
                 {
-                    Stream stream = OpenReadStream(resolution.Volumes[0]);
-                    ownedStreams.Add(stream);
-                    return ZipArchive.OpenArchive(stream, streamOpts);
+                    var single = new LazyFileStream(resolution.Volumes[0], pool, ct);
+                    ownedDisposables.Add(single);
+                    return ZipArchive.OpenArchive(single, streamOpts);
                 }
 
                 // Multi-volume ZIP (legacy .z01+.zip or numeric .zip.001+):
-                // SharpCompress ZipArchive.OpenArchive(IReadOnlyList<FileInfo>, ...) requires
+                // SharpCompress ZipArchive.OpenArchive(IReadOnlyList<Stream>, ...) requires
                 // the .zip file (containing EOCD/Central Directory) at index 0 for legacy split ZIPs.
                 bool isLegacySplit = resolution.Volumes.Any(ArchiveVolumeResolver.IsLegacySplitZipPart);
-                var fileInfos = new List<FileInfo>(resolution.Volumes.Count);
+                var ordered = new List<string>(resolution.Volumes.Count);
                 if (isLegacySplit)
                 {
                     string? zipVol = resolution.Volumes.FirstOrDefault(v =>
                         v.EndsWith(".zip", StringComparison.OrdinalIgnoreCase));
                     if (zipVol != null)
-                        fileInfos.Add(new FileInfo(zipVol));
+                        ordered.Add(zipVol);
                     foreach (var v in resolution.Volumes)
                     {
                         if (!string.Equals(v, zipVol, StringComparison.Ordinal))
-                            fileInfos.Add(new FileInfo(v));
+                            ordered.Add(v);
                     }
                 }
                 else
                 {
-                    foreach (var v in resolution.Volumes)
-                        fileInfos.Add(new FileInfo(v));
+                    ordered.AddRange(resolution.Volumes);
                 }
-                return ZipArchive.OpenArchive(fileInfos, fileOpts);
+
+                var streams = WrapVolumes(ordered);
+                return ZipArchive.OpenArchive(streams, streamOpts);
             }
             case ArchiveKind.Rar:
             {
                 if (resolution.Volumes.Count == 1)
                 {
-                    Stream stream = OpenReadStream(resolution.Volumes[0]);
-                    ownedStreams.Add(stream);
-                    return RarArchive.OpenArchive(stream, streamOpts);
+                    var single = new LazyFileStream(resolution.Volumes[0], pool, ct);
+                    ownedDisposables.Add(single);
+                    return RarArchive.OpenArchive(single, streamOpts);
                 }
 
-                // Lazy FileInfo volume loading avoids EMFILE on 800+ part RAR archives.
-                var fileInfos = new List<FileInfo>(resolution.Volumes.Count);
-                foreach (var v in resolution.Volumes)
-                    fileInfos.Add(new FileInfo(v));
-                return RarArchive.OpenArchive(fileInfos, fileOpts);
+                // Bounded LRU LazyFileStream pool prevents EMFILE on 800+ volume RARs
+                // and guarantees deterministic handle cleanup if OpenArchive throws.
+                var streams = WrapVolumes(resolution.Volumes);
+                return RarArchive.OpenArchive(streams, streamOpts);
             }
             case ArchiveKind.SevenZip:
             {
-                Stream stream = resolution.Volumes.Count == 1
-                    ? OpenReadStream(resolution.Volumes[0])
-                    : MultiVolumeStream.OpenFiles(resolution.Volumes);
-                ownedStreams.Add(stream);
-                return SevenZipArchive.OpenArchive(stream, streamOpts);
+                if (resolution.Volumes.Count == 1)
+                {
+                    var single = new LazyFileStream(resolution.Volumes[0], pool, ct);
+                    ownedDisposables.Add(single);
+                    return SevenZipArchive.OpenArchive(single, streamOpts);
+                }
+
+                var volStreams = WrapVolumes(resolution.Volumes);
+                var multi = new MultiVolumeStream(volStreams, leaveOpen: true);
+                ownedDisposables.Add(multi);
+                return SevenZipArchive.OpenArchive(multi, streamOpts);
             }
             default:
                 throw new NotSupportedException($"Unsupported archive kind: {resolution.Kind}");

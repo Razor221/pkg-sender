@@ -700,9 +700,9 @@ public class ArchiveHardeningTests : IDisposable
         Assert.False(srv.IsTransferComplete("cov", size));
     }
 
-    // 12) GoldHEN 4 GiB max piece sizing up to 16-piece clamp.
+    // 12) GoldHEN 4 GiB max piece sizing up to 32-piece clamp (covers up to 128 GiB).
     [Fact]
-    public void Ps4Installer_SplitCount_Enforces4GiBMaxPieceUpTo16()
+    public void Ps4Installer_SplitCount_Enforces4GiBMaxPieceUpTo32()
     {
         const long MiB = 1L << 20;
         const long GiB = 1L << 30;
@@ -714,7 +714,23 @@ public class ArchiveHardeningTests : IDisposable
         Assert.Equal(5, Ps4Installer.SplitCount(17 * GiB));
         Assert.Equal(13, Ps4Installer.SplitCount(50 * GiB));
         Assert.Equal(16, Ps4Installer.SplitCount(64 * GiB));
-        Assert.Equal(16, Ps4Installer.SplitCount(100 * GiB));
+        Assert.Equal(25, Ps4Installer.SplitCount(100 * GiB));
+        Assert.Equal(32, Ps4Installer.SplitCount(128 * GiB));
+        Assert.Equal(32, Ps4Installer.SplitCount(160 * GiB));
+
+        string manifest = Ps4Installer.BuildManifest(i => $"http://127.0.0.1/pkg/p{i}", 100 * GiB, 25, "AABB");
+        using var doc = System.Text.Json.JsonDocument.Parse(manifest);
+        Assert.Equal(25, doc.RootElement.GetProperty("numberOfSplitFiles").GetInt32());
+        Assert.Equal(25, doc.RootElement.GetProperty("pieces").GetArrayLength());
+
+        string clamped = Ps4Installer.BuildManifest(i => $"http://127.0.0.1/pkg/p{i}", 160 * GiB, 40, "AABB");
+        using var doc2 = System.Text.Json.JsonDocument.Parse(clamped);
+        Assert.Equal(32, doc2.RootElement.GetProperty("numberOfSplitFiles").GetInt32());
+
+        using var srv = new RangeFileServer(new Dictionary<string, string>(), AllocPort());
+        srv.RegisterPieces("split32", new MemoryRangeSource(new byte[1024]), 40);
+        Assert.True(srv.TryGetSource(RangeFileServer.PieceId("split32", 31), out _));
+        Assert.False(srv.TryGetSource(RangeFileServer.PieceId("split32", 32), out _));
     }
 
     // 13) Store-encrypted (>128 KiB) wrong password returns WrongPassword + mixed Store ZIP fast path.
@@ -1225,6 +1241,594 @@ public class ArchiveHardeningTests : IDisposable
             mgr.Dispose();
             int n = await reader.ReadAsync(new byte[4096]);
             Assert.Equal(0, n);
+        }
+    }
+
+    // 19) Batch C — Opus H1: full-ring drop + backward retry inside historyReserve yields ReopenCount == 0.
+    [Fact]
+    public async Task StreamingArchiveRangeSource_FullRingDrop_BackwardRetryInsideHistoryReserve_ZeroReopens()
+    {
+        const int prefixCap = 64 * 1024;
+        const int ringCap = 512 * 1024; // historyReserve = min(16 MiB, ringCap / 4) = 128 KiB
+        const int historyReserve = ringCap / 4;
+        var data = BuildPattern(prefixCap + ringCap * 4);
+        string zipPath = CreateZip("h1_history.zip", CompressionLevel.Optimal, ("h1.pkg", data));
+        var entry = new ArchiveEntryRef(zipPath, "h1.pkg", ArchiveKind.Zip, new[] { zipPath });
+
+        using var src = new StreamingArchiveRangeSource(
+            entry, data.Length,
+            prefixCapacityBytes: prefixCap,
+            ringCapacityBytes: ringCap);
+
+        int p = prefixCap + ringCap + 128 * 1024;
+        using (var r1 = src.OpenAt(0))
+        {
+            byte[] buf = new byte[64 * 1024];
+            int total = 0;
+            while (total < p)
+            {
+                int want = Math.Min(buf.Length, p - total);
+                await r1.ReadExactlyAsync(buf.AsMemory(0, want));
+                total += want;
+                await Task.Delay(5);
+            }
+        }
+
+        // Let background worker fill the ring to backpressure behind P.
+        await Task.Delay(150);
+
+        // Even with a concurrent probe ahead of P, the 15s post-unregister pin protects P - historyReserve/2.
+        using (var probe = src.OpenAt(p + 64 * 1024))
+        {
+            byte[] pb = new byte[4096];
+            await probe.ReadExactlyAsync(pb);
+            Assert.Equal(data.AsSpan(p + 64 * 1024, pb.Length).ToArray(), pb);
+            await Task.Delay(100);
+        }
+
+        int retryOff = p - historyReserve / 2;
+        byte[] retryBuf = new byte[data.Length - retryOff];
+        using (var r2 = src.OpenAt(retryOff))
+            await r2.ReadExactlyAsync(retryBuf);
+
+        Assert.Equal(data.AsSpan(retryOff).ToArray(), retryBuf);
+        Assert.Equal(0, src.ReopenCount);
+    }
+
+    // 20) Batch C — Carbon N-C1a: warm prefix, fill ring completely, OpenAt(prefixCap + ringCap + 16 KiB) -> no deadlock.
+    [Fact]
+    public async Task StreamingArchiveRangeSource_ForwardSeekPastFullRing_CompletesWithoutDeadlock()
+    {
+        const int prefixCap = 32 * 1024;
+        const int ringCap = 64 * 1024;
+        var data = BuildPattern(prefixCap + ringCap * 6);
+        string zipPath = CreateZip("nc1a.zip", CompressionLevel.Optimal, ("a.pkg", data));
+        var entry = new ArchiveEntryRef(zipPath, "a.pkg", ArchiveKind.Zip, new[] { zipPath });
+
+        // Tight multi-reader maxForwardSkipBytes proves single-reader forward-skip budget also applies.
+        using var src = new StreamingArchiveRangeSource(
+            entry, data.Length,
+            prefixCapacityBytes: prefixCap,
+            ringCapacityBytes: ringCap,
+            maxForwardSkipBytes: 8 * 1024,
+            singleReaderForwardSkipBytes: 256 * 1024);
+
+        await src.WarmUpPrefixAsync();
+        for (int i = 0; i < 40 && src.BytesDecompressed < prefixCap + ringCap; i++)
+            await Task.Delay(15);
+        await Task.Delay(100);
+
+        int target = prefixCap + ringCap + 16 * 1024;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        byte[] tail = new byte[data.Length - target];
+        using (var s = src.OpenAt(target))
+            await s.ReadExactlyAsync(tail, cts.Token);
+
+        Assert.Equal(data.AsSpan(target).ToArray(), tail);
+        Assert.Equal(0, src.ReopenCount);
+    }
+
+    // 21) Batch C — Carbon N-C1b: start at prefixCap + 4 KiB, stream > ringCap + 16 KiB, close, continue to EOF -> 0 reopens.
+    [Fact]
+    public async Task StreamingArchiveRangeSource_PaddingOffsetPastPrefix_ChunkedContinuation_NoDeadlockZeroReopens()
+    {
+        const int prefixCap = 32 * 1024;
+        const int ringCap = 64 * 1024;
+        var data = BuildPattern(prefixCap + ringCap * 6);
+        string zipPath = CreateZip("nc1b.zip", CompressionLevel.Optimal, ("b.pkg", data));
+        var entry = new ArchiveEntryRef(zipPath, "b.pkg", ArchiveKind.Zip, new[] { zipPath });
+
+        using var src = new StreamingArchiveRangeSource(
+            entry, data.Length,
+            prefixCapacityBytes: prefixCap,
+            ringCapacityBytes: ringCap);
+
+        int start = prefixCap + 4 * 1024;
+        int firstLen = ringCap + 16 * 1024;
+        byte[] part1 = new byte[firstLen];
+        using (var r1 = src.OpenAt(start))
+            await r1.ReadExactlyAsync(part1);
+        Assert.Equal(data.AsSpan(start, firstLen).ToArray(), part1);
+
+        // Let worker refill to backpressure after reader 1 closes.
+        await Task.Delay(150);
+
+        int nextOff = start + firstLen;
+        byte[] part2 = new byte[data.Length - nextOff];
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using (var r2 = src.OpenAt(nextOff))
+            await r2.ReadExactlyAsync(part2, cts.Token);
+
+        Assert.Equal(data.AsSpan(nextOff).ToArray(), part2);
+        Assert.Equal(0, src.ReopenCount);
+    }
+
+    // 22) Batch C — Carbon N-M1 / Opus M1: single transient IOException with 4 concurrent readers recovers on retry #1.
+    private sealed class GatedFailOnceStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly long _failAt;
+        private readonly Func<bool> _shouldFail;
+        private readonly ManualResetEventSlim? _gate;
+        private long _pos;
+
+        public GatedFailOnceStream(Stream inner, long failAt, Func<bool> shouldFail, ManualResetEventSlim? gate)
+        {
+            _inner = inner;
+            _failAt = failAt;
+            _shouldFail = shouldFail;
+            _gate = gate;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => _pos; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_pos >= _failAt && _shouldFail())
+            {
+                _gate?.Wait(TimeSpan.FromSeconds(5));
+                throw new IOException("simulated transient SMB hiccup");
+            }
+            int got = _inner.Read(buffer, offset, count);
+            _pos += got;
+            return got;
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _inner.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
+    [Fact]
+    public async Task StreamingArchiveRangeSource_SingleTransientIoException_FourConcurrentReaders_RecoversOnFirstRetry()
+    {
+        const int prefixCap = 32 * 1024;
+        const int ringCap = 128 * 1024;
+        var data = BuildPattern(384 * 1024);
+        string zipPath = CreateZip("nm1_4readers.zip", CompressionLevel.Optimal, ("m1.pkg", data));
+        var entry = new ArchiveEntryRef(zipPath, "m1.pkg", ArchiveKind.Zip, new[] { zipPath });
+
+        int failCount = 0;
+        using var gate = new ManualResetEventSlim(false);
+        using var src = new StreamingArchiveRangeSource(
+            entry, data.Length,
+            prefixCapacityBytes: prefixCap,
+            ringCapacityBytes: ringCap);
+        src.EntryStreamFilter = s => new GatedFailOnceStream(
+            s,
+            failAt: prefixCap + 16 * 1024,
+            shouldFail: () => Interlocked.Increment(ref failCount) == 1,
+            gate: gate);
+
+        await src.WarmUpPrefixAsync();
+
+        // Start 4 concurrent readers parked ahead of the failure point in Branch 6.
+        int target = prefixCap + 32 * 1024;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var readers = Enumerable.Range(0, 4).Select(_ => src.OpenAt(target)).ToArray();
+        try
+        {
+            var tasks = readers.Select(async r =>
+            {
+                byte[] buf = new byte[64 * 1024];
+                await r.ReadExactlyAsync(buf, cts.Token);
+                return buf;
+            }).ToArray();
+
+            await Task.Delay(100);
+            gate.Set();
+
+            var results = await Task.WhenAll(tasks);
+            var expected = data.AsSpan(target, 64 * 1024).ToArray();
+            foreach (var got in results)
+                Assert.Equal(expected, got);
+            Assert.Equal(1, src.ReopenCount);
+        }
+        finally
+        {
+            foreach (var r in readers)
+                r.Dispose();
+        }
+    }
+
+    // 23) Batch C — Carbon N-H1 / Opus M3: bounded LazyFileStream handle pool, cancellable solid 7z,
+    //     and clean Windows deletion immediately after corrupt multi-volume open failure.
+    [Fact]
+    public void ArchiveReader_LazyFileStream_BoundedHandles_CancellableSolid7z_AndCleanDeleteOnCorruptOpen()
+    {
+        // 1) Bounded LRU pool: 24 LazyFileStreams, pool max 8 -> 0 upfront handles, <= 8 ever open.
+        string poolDir = Path.Combine(_dir, "lru_pool");
+        Directory.CreateDirectory(poolDir);
+        var files = new List<string>();
+        for (int i = 0; i < 24; i++)
+        {
+            string p = Path.Combine(poolDir, $"vol_{i:00}.bin");
+            File.WriteAllBytes(p, new byte[] { (byte)i, (byte)(i + 1), (byte)(i + 2), (byte)(i + 3) });
+            files.Add(p);
+        }
+        using (var pool = new LazyFileHandlePool(maxOpenHandles: 8))
+        {
+            var streams = files.Select(f => new LazyFileStream(f, pool)).ToList();
+            try
+            {
+                Assert.All(streams, s => Assert.Equal(4, s.Length));
+                Assert.Equal(0, pool.OpenHandleCount);
+
+                byte[] b = new byte[4];
+                for (int round = 0; round < 2; round++)
+                {
+                    for (int i = 0; i < streams.Count; i++)
+                    {
+                        streams[i].Position = 0;
+                        Assert.Equal(4, streams[i].Read(b, 0, 4));
+                        Assert.Equal((byte)i, b[0]);
+                        Assert.True(pool.OpenHandleCount <= 8);
+                    }
+                }
+                Assert.InRange(pool.MaxObservedOpenHandles, 1, 8);
+            }
+            finally
+            {
+                foreach (var s in streams) s.Dispose();
+            }
+            Assert.Equal(0, pool.OpenHandleCount);
+        }
+
+        // 2) Pre-cancelled token aborts solid 7z open/skip immediately with OperationCanceledException.
+        string solid7z = FixturePath("solid_multi.7z");
+        using (var cts = new CancellationTokenSource())
+        {
+            cts.Cancel();
+            Assert.ThrowsAny<OperationCanceledException>(() => GameReader.ReadArchive(solid7z, ct: cts.Token));
+        }
+
+        // 3) Mid-read cancellation on LazyFileStream throws OperationCanceledException immediately.
+        using (var pool = new LazyFileHandlePool())
+        using (var cts = new CancellationTokenSource())
+        using (var lfs = new LazyFileStream(files[0], pool, cts.Token))
+        {
+            cts.Cancel();
+            Assert.Throws<OperationCanceledException>(() => lfs.Read(new byte[4], 0, 4));
+        }
+
+        // 4) Corrupt multi-volume RAR & corrupt legacy split ZIP release all handles immediately on Windows.
+        string corruptDir = Path.Combine(_dir, "corrupt_vols");
+        Directory.CreateDirectory(corruptDir);
+        string r1 = Path.Combine(corruptDir, "bad.part1.rar");
+        string r2 = Path.Combine(corruptDir, "bad.part2.rar");
+        File.WriteAllBytes(r1, Encoding.ASCII.GetBytes("not a valid rar volume 1"));
+        File.WriteAllBytes(r2, Encoding.ASCII.GetBytes("not a valid rar volume 2"));
+        var rarRes = GameReader.ReadArchive(r1);
+        Assert.Equal(ArchiveStatus.CorruptOrUnsupported, rarRes.Status);
+        File.Delete(r1);
+        File.Delete(r2);
+        Assert.False(File.Exists(r1));
+        Assert.False(File.Exists(r2));
+
+        string z1 = Path.Combine(corruptDir, "bad.z01");
+        string zz = Path.Combine(corruptDir, "bad.zip");
+        File.WriteAllBytes(z1, Encoding.ASCII.GetBytes("not a valid zip part 1"));
+        File.WriteAllBytes(zz, Encoding.ASCII.GetBytes("not a valid zip central dir"));
+        var zipRes = GameReader.ReadArchive(zz);
+        Assert.Equal(ArchiveStatus.CorruptOrUnsupported, zipRes.Status);
+        File.Delete(z1);
+        File.Delete(zz);
+        Assert.False(File.Exists(z1));
+        Assert.False(File.Exists(zz));
+    }
+
+    // 24) Batch C — Carbon N-M2 / Opus L2 & M4: bounded tail slack, short-body send-buffer trim,
+    //     and FileRequested suppressed when OpenAt throws 503 backpressure.
+    private sealed class BackpressureRangeSource : IRangeSource
+    {
+        public long Length => 4096;
+        public Stream OpenAt(long offset) => throw new StreamingBackpressureException(offset, "busy", retryAfterSeconds: 2);
+    }
+
+    [Fact]
+    public async Task RangeFileServer_IsTransferComplete_BoundedTailSlack_ShortBodyTrim_AndNoFileRequestedOn503()
+    {
+        const int size = 200_000;
+        var data = BuildPattern(size);
+        int port = AllocPort();
+        using var srv = new RangeFileServer(new Dictionary<string, string>(), port)
+        {
+            CopyBufferSize = 64 * 1024,
+            SendBufferSize = 64 * 1024,
+        };
+        srv.RegisterSource("tail", new MemoryRangeSource(data));
+        srv.RegisterSource("shorttail", new ShortEofRangeSource(data, size - 512));
+        srv.RegisterSource("bp", new BackpressureRangeSource());
+        var requested = new List<string>();
+        srv.FileRequested += id => { lock (requested) requested.Add(id); };
+        srv.Start();
+
+        async Task FetchRange(string id, long s, long e)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, srv.UrlForPkg("127.0.0.1", id));
+            req.Headers.Range = new RangeHeaderValue(s, e);
+            using var resp = await _http.SendAsync(req);
+            Assert.Equal(HttpStatusCode.PartialContent, resp.StatusCode);
+            _ = await resp.Content.ReadAsByteArrayAsync();
+        }
+
+        // maxTailSlack = min(64 KiB, 200_000 / 200) = 1_000 bytes.
+        // Oversized tail gap (1_500 bytes) must be rejected.
+        await FetchRange("tail", 0, size - 1501);
+        Assert.False(srv.IsTransferComplete("tail", size));
+
+        // Bounded trailing CNT padding gap (500 bytes) must be accepted.
+        await FetchRange("tail", size - 1500, size - 501);
+        Assert.True(srv.IsTransferComplete("tail", size));
+
+        // Short/aborted final body inside tail-slack window MUST NOT falsely complete
+        // because !bodyComplete trims committed interval back by SendBufferSize (64 KiB).
+        using (var cl = new TcpClient())
+        {
+            await cl.ConnectAsync("127.0.0.1", port);
+            using var ns = cl.GetStream();
+            byte[] req = Encoding.ASCII.GetBytes("GET /pkg/shorttail HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            await ns.WriteAsync(req);
+            byte[] buf = new byte[16384];
+            while (await ns.ReadAsync(buf) > 0) { }
+        }
+        for (int i = 0; i < 40 && srv.ActiveRequestsFor("shorttail") != 0; i++)
+            await Task.Delay(25);
+        Assert.True(srv.ServedFor("shorttail") >= size - 1024);
+        Assert.False(srv.IsTransferComplete("shorttail", size));
+
+        // Backpressure 503 must NOT fire FileRequested.
+        using (var resp = await _http.GetAsync(srv.UrlForPkg("127.0.0.1", "bp")))
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, resp.StatusCode);
+        lock (requested)
+            Assert.DoesNotContain("bp", requested);
+    }
+
+    // 25) Batch C — Carbon N-M3: failed CachedArchiveRangeSource.OpenAt throws IOException (HTTP 503), not 404.
+    [Fact]
+    public async Task CachedArchiveRangeSource_FailedExtraction_OpenAtThrowsIOException_MappedToHttp503()
+    {
+        var data = BuildPattern(64 * 1024);
+        string zipPath = CreateZip("nm3_fail.zip", CompressionLevel.Optimal, ("ok.pkg", data));
+        string cacheDir = Path.Combine(_dir, "nm3_cache");
+        var missingEntry = new ArchiveEntryRef(zipPath, "missing.pkg", ArchiveKind.Zip, new[] { zipPath });
+
+        using var mgr = new ArchiveCacheManager(cacheDir, _ => 10L * 1024 * 1024 * 1024);
+        using var lease = mgr.Acquire(missingEntry, 1024);
+        await Assert.ThrowsAsync<IOException>(() => lease.EnsureExtractedAsync());
+        Assert.NotNull(lease.Source.Error);
+
+        var ex = Assert.Throws<IOException>(() => lease.Source.OpenAt(0));
+        Assert.IsNotType<FileNotFoundException>(ex);
+
+        int port = AllocPort();
+        using var srv = new RangeFileServer(new Dictionary<string, string>(), port);
+        srv.RegisterSource("fail503", lease.Source);
+        srv.Start();
+
+        using var resp = await _http.GetAsync(srv.UrlForPkg("127.0.0.1", "fail503"));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, resp.StatusCode);
+    }
+
+    // 26) Round 3 A1 + A2 / F-01: multi-piece Revoke -> UnregisterPieces -> Unrevoke -> RegisterPieces
+    //     serves .p0 cleanly (200/206), RegisterPieces syncs revoked state, and ResetServed handles coverage.
+    [Fact]
+    public async Task RangeFileServer_MultiPiece_CancelResend_UnrevokesPieces_AndResetServedCoverage()
+    {
+        const int size = 64 * 1024;
+        const int pieceCount = 4;
+        const int pieceSize = size / pieceCount;
+        var data = BuildPattern(size);
+        var src = new MemoryRangeSource(data);
+        string diskPath = Path.Combine(_dir, "mp_cancel_resend.pkg");
+        File.WriteAllBytes(diskPath, data);
+
+        int port = AllocPort();
+        using var srv = new RangeFileServer(new Dictionary<string, string>(), port);
+        srv.Start();
+
+        const string id = "mp1";
+        string p0Url = srv.UrlFor("127.0.0.1", RangeFileServer.PieceId(id, 0));
+
+        // Initial register -> .p0 serves 200.
+        srv.RegisterPieces(id, src, pieceCount);
+        using (var resp = await _http.GetAsync(p0Url))
+        {
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            Assert.Equal(data.AsSpan(0, pieceSize).ToArray(), await resp.Content.ReadAsByteArrayAsync());
+        }
+        Assert.True(srv.ServedFor(id) >= pieceSize);
+        Assert.Equal(pieceSize, srv.UniqueBytesServedFor(id));
+
+        // Cancel flow: Revoke (marks parent + .p0..p3) -> UnregisterPieces (clears piece _revoked, keeps stats).
+        srv.Revoke(id);
+        using (var resp = await _http.GetAsync(p0Url))
+            Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+        srv.UnregisterPieces(id);
+
+        // Resume with preserveCoverage: true across UnregisterPieces + RegisterPieces keeps coverage while zeroing Served.
+        srv.ResetServed(id, preserveCoverage: true);
+        Assert.Equal(0, srv.ServedFor(id));
+        srv.Unrevoke(id);
+        srv.RegisterPieces(id, src, pieceCount);
+        Assert.Equal(pieceSize, srv.UniqueBytesServedFor(id));
+
+        // Re-send flow: fresh 200 and 206 on .p0.
+        using (var resp = await _http.GetAsync(p0Url))
+        {
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            Assert.Equal(data.AsSpan(0, pieceSize).ToArray(), await resp.Content.ReadAsByteArrayAsync());
+        }
+        using (var req = new HttpRequestMessage(HttpMethod.Get, p0Url))
+        {
+            req.Headers.Range = new RangeHeaderValue(0, 1023);
+            using var resp = await _http.SendAsync(req);
+            Assert.Equal(HttpStatusCode.PartialContent, resp.StatusCode);
+            Assert.Equal(data.AsSpan(0, 1024).ToArray(), await resp.Content.ReadAsByteArrayAsync());
+        }
+
+        // Preserve coverage while pieces remain registered (raw Served zeroes, coverage retained).
+        srv.ResetServed(id, preserveCoverage: true);
+        Assert.Equal(0, srv.ServedFor(id));
+        Assert.Equal(pieceSize, srv.UniqueBytesServedFor(id));
+
+        // Full ResetServed(id, false) while pieces are unregistered MUST wipe piece stats cleanly.
+        srv.UnregisterPieces(id);
+        srv.ResetServed(id, preserveCoverage: false);
+        srv.RegisterPieces(id, src, pieceCount);
+        Assert.Equal(0, srv.ServedFor(id));
+        Assert.Equal(0, srv.UniqueBytesServedFor(id));
+        Assert.Equal(-1, srv.MaxEndOffsetServed(id));
+        Assert.False(srv.IsTransferComplete(id, size));
+
+        // Revoke -> RegisterPieces (path overload) syncs piece revoked state until Unrevoke.
+        const string pathId = "mp_path";
+        string pathP0Url = srv.UrlFor("127.0.0.1", RangeFileServer.PieceId(pathId, 0));
+        srv.Revoke(pathId);
+        srv.RegisterPieces(pathId, diskPath, pieceCount);
+        using (var resp = await _http.GetAsync(pathP0Url))
+            Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+        srv.Unrevoke(pathId);
+        using (var resp = await _http.GetAsync(pathP0Url))
+        {
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            Assert.Equal(data.AsSpan(0, pieceSize).ToArray(), await resp.Content.ReadAsByteArrayAsync());
+        }
+    }
+
+    // 27) Round 3 F-03: Windows NTFS delete-on-close when CancelAndDelete runs while reader handle is open.
+    [Fact]
+    public async Task ArchiveCacheManager_CancelAndDelete_WithOpenReader_DeletesOnClose()
+    {
+        var data = BuildPattern(64 * 1024);
+        string zipPath = CreateZip("f03_delete_on_close.zip", CompressionLevel.Optimal, ("game.pkg", data));
+        string cacheDir = Path.Combine(_dir, "f03_cache");
+        var entry = new ArchiveEntryRef(zipPath, "game.pkg", ArchiveKind.Zip, new[] { zipPath });
+
+        using var mgr = new ArchiveCacheManager(cacheDir, _ => 10L * 1024 * 1024 * 1024);
+        var lease = mgr.Acquire(entry, data.Length);
+        string tempPath = lease.TempFilePath;
+        await lease.EnsureExtractedAsync();
+        Assert.True(File.Exists(tempPath));
+
+        using (var reader = lease.Source.OpenAt(0))
+        {
+            var head = new byte[4096];
+            int firstRead = await reader.ReadAsync(head);
+            Assert.True(firstRead > 0);
+            Assert.Equal(data.AsSpan(0, firstRead).ToArray(), head.AsSpan(0, firstRead).ToArray());
+
+            // Dispose lease -> CancelAndDelete() while ProgressiveCacheReadStream holds an open handle.
+            lease.Dispose();
+
+            // Reading after disposal terminates cleanly with 0 bytes.
+            int afterRead = await reader.ReadAsync(head);
+            Assert.Equal(0, afterRead);
+        }
+
+        Assert.False(File.Exists(tempPath));
+        Assert.Empty(Directory.GetFiles(cacheDir, "*.pkg.tmp", SearchOption.TopDirectoryOnly));
+    }
+
+    // 28) Round 3 F-04: LazyCatalogArchiveSource inner-lease detach leaves wrapper registered & serving fresh reads.
+    [Fact]
+    public async Task LazyCatalogArchiveSource_DetachInnerLease_ServesFreshReadsOnSubsequentOpenAt()
+    {
+        var data = BuildPattern(64 * 1024);
+        string zipPath = CreateZip("f04_lazy_detach.zip", CompressionLevel.Optimal, ("game.pkg", data));
+        var entry = new ArchiveEntryRef(zipPath, "game.pkg", ArchiveKind.Zip, new[] { zipPath });
+
+        foreach (bool useTempCache in new[] { false, true })
+        {
+            string cacheDir = Path.Combine(_dir, useTempCache ? "f04_cache_tmp" : "f04_cache_live");
+            using var cacheMgr = new ArchiveCacheManager(cacheDir, _ => 10L * 1024 * 1024 * 1024);
+            var settings = new AppSettings { ExtractArchiveToTemp = useTempCache, TempDir = cacheDir };
+
+            using var lazy = new LazyCatalogArchiveSource(
+                entry,
+                data.Length,
+                password: null,
+                settingsProvider: () => settings,
+                cacheProvider: _ => cacheMgr);
+
+            Assert.False(lazy.HasInnerLease);
+
+            int port = AllocPort();
+            using var srv = new RangeFileServer(new Dictionary<string, string>(), port);
+            srv.RegisterSource("cat", lazy);
+            srv.Start();
+
+            // First open creates inner lease; detach(force: false) must refuse while stream is active.
+            using (var s1 = lazy.OpenAt(0))
+            {
+                Assert.True(lazy.HasInnerLease);
+                Assert.Null(lazy.DetachInnerLease(force: false));
+                var b1 = new byte[4096];
+                int n1 = await s1.ReadAsync(b1);
+                Assert.Equal(4096, n1);
+                Assert.Equal(data.AsSpan(0, 4096).ToArray(), b1);
+            }
+
+            // Once idle, detach clears only _inner and leaves lazy registered on RangeFileServer.
+            var detached = lazy.DetachInnerLease(force: false);
+            Assert.NotNull(detached);
+            Assert.False(lazy.HasInnerLease);
+            detached!.Dispose();
+            if (useTempCache)
+                Assert.Empty(Directory.GetFiles(cacheDir, "*.pkg.tmp", SearchOption.TopDirectoryOnly));
+
+            // Subsequent OpenAt and HTTP Range request succeed without re-registering.
+            using (var s2 = lazy.OpenAt(8192))
+            {
+                Assert.True(lazy.HasInnerLease);
+                var b2 = new byte[4096];
+                int total = 0;
+                while (total < b2.Length)
+                {
+                    int got = await s2.ReadAsync(b2.AsMemory(total));
+                    if (got == 0) break;
+                    total += got;
+                }
+                Assert.Equal(4096, total);
+                Assert.Equal(data.AsSpan(8192, 4096).ToArray(), b2);
+            }
+
+            using (var req = new HttpRequestMessage(HttpMethod.Get, srv.UrlForPkg("127.0.0.1", "cat")))
+            {
+                req.Headers.Range = new RangeHeaderValue(16384, 32767);
+                using var resp = await _http.SendAsync(req);
+                Assert.Equal(HttpStatusCode.PartialContent, resp.StatusCode);
+                var body = await resp.Content.ReadAsByteArrayAsync();
+                Assert.Equal(data.AsSpan(16384, 16384).ToArray(), body);
+            }
         }
     }
 }

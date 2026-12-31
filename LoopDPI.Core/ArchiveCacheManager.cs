@@ -62,6 +62,7 @@ public sealed class CachedArchiveRangeSource : IRangeSource
     public long Length => _slot.ExpectedSize;
     public long ExtractedBytes => Volatile.Read(ref _slot.WrittenBytes);
     public bool IsCompleted => Volatile.Read(ref _slot.Completed);
+    public Exception? Error => Volatile.Read(ref _slot.Error);
 
     public Task EnsureExtractedAsync(IProgress<ExtractionProgress>? progress = null, CancellationToken ct = default) =>
         _slot.EnsureExtractedAsync(progress, ct);
@@ -70,6 +71,11 @@ public sealed class CachedArchiveRangeSource : IRangeSource
     {
         if (offset < 0 || offset > _slot.ExpectedSize)
             throw new ArgumentOutOfRangeException(nameof(offset));
+
+        if (Volatile.Read(ref _slot.Error) is Exception err)
+            throw new IOException(err.Message, err);
+        if (Volatile.Read(ref _slot.Disposed))
+            throw new IOException("Cache extraction has been disposed.");
 
         _slot.EnsureStarted();
         return new ProgressiveCacheReadStream(_slot, offset);
@@ -90,8 +96,12 @@ public sealed class CachedArchiveRangeSource : IRangeSource
             {
                 try
                 {
-                    _fs = new FileStream(slot.TempFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
+                    _fs = new FileStream(slot.TempFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
                         256 * 1024, FileOptions.SequentialScan);
+                }
+                catch (FileNotFoundException) when (Volatile.Read(ref slot.Error) is Exception err)
+                {
+                    throw new IOException(err.Message, err);
                 }
                 catch (FileNotFoundException) when (Volatile.Read(ref slot.Disposed))
                 {
@@ -377,7 +387,7 @@ public sealed class ArchiveCacheManager : IDisposable
 
         private void RunExtraction(CancellationToken ct)
         {
-            var ownedStreams = new List<Stream>(Entry.VolumePaths.Count);
+            var ownedDisposables = new List<IDisposable>(Entry.VolumePaths.Count + 2);
             IArchive? archive = null;
             IReader? solidReader = null;
             Stream? entryStream = null;
@@ -387,13 +397,13 @@ public sealed class ArchiveCacheManager : IDisposable
             try
             {
                 Directory.CreateDirectory(_mgr._tempDirectory);
-                outFs = new FileStream(TempFilePath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite,
+                outFs = new FileStream(TempFilePath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete,
                     256 * 1024, FileOptions.SequentialScan);
                 outFs.SetLength(0);
 
                 bool isMultiVolume = Entry.VolumePaths.Count > 1;
                 archive = ArchiveReader.OpenArchiveForVolumes(
-                    Entry.Kind, Entry.VolumePaths, isMultiVolume, Password, ownedStreams);
+                    Entry.Kind, Entry.VolumePaths, isMultiVolume, Password, ownedDisposables, ct);
                 (entryStream, solidReader) = ArchiveReader.OpenEntryStream(archive, Entry.EntryKey, ct);
 
                 byte[] buf = new byte[256 * 1024];
@@ -437,9 +447,9 @@ public sealed class ArchiveCacheManager : IDisposable
                 try { entryStream?.Dispose(); } catch { }
                 try { solidReader?.Dispose(); } catch { }
                 try { archive?.Dispose(); } catch { }
-                foreach (var s in ownedStreams)
+                for (int i = ownedDisposables.Count - 1; i >= 0; i--)
                 {
-                    try { s.Dispose(); } catch { }
+                    try { ownedDisposables[i].Dispose(); } catch { }
                 }
 
                 if (failed)
@@ -501,57 +511,67 @@ public sealed class ArchiveCacheManager : IDisposable
         string key = BuildSlotKey(entry.ArchivePath, entry.EntryKey, fp);
 
         CacheSlot slot;
-        lock (_createLock)
+        while (true)
         {
-            if (_disposed || _retired)
-                throw new ObjectDisposedException(nameof(ArchiveCacheManager));
-
-            if (!_slots.TryGetValue(key, out slot!)
-                || Volatile.Read(ref slot.Disposed)
-                || Volatile.Read(ref slot.Error) != null)
+            List<CacheSlot>? pruned = null;
+            lock (_createLock)
             {
-                var pruned = CollectUnreferencedLocked();
-                foreach (var p in pruned)
-                    p.CancelAndDelete();
+                if (_disposed || _retired)
+                    throw new ObjectDisposedException(nameof(ArchiveCacheManager));
 
-                long otherPending = 0;
-                foreach (var live in _liveSlots)
+                if (_slots.TryGetValue(key, out slot!)
+                    && !Volatile.Read(ref slot.Disposed)
+                    && Volatile.Read(ref slot.Error) == null)
                 {
-                    if (Volatile.Read(ref live.Disposed)
-                        || Volatile.Read(ref live.Completed)
-                        || Volatile.Read(ref live.Error) != null)
-                        continue;
-                    long rem = live.ExpectedSize - Volatile.Read(ref live.WrittenBytes);
-                    if (rem > 0)
-                        otherPending += rem;
+                    Interlocked.Increment(ref slot.RefCount);
+                    break;
                 }
 
-                long required = DiskSpaceHelper.CalculateRequiredBytes(uncompressedSize) + otherPending;
-                long? avail = _freeSpaceProvider(_tempDirectory);
-                if (avail.HasValue && avail.Value < required)
-                    throw new InsufficientDiskSpaceException(required, avail.Value, _tempDirectory);
-
-                Directory.CreateDirectory(_tempDirectory);
-                string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..16].ToLowerInvariant();
-                string tmpFile = Path.Combine(_tempDirectory, $"{hash}_{Guid.NewGuid():N}.pkg.tmp");
-                RegisterActiveTempFile(tmpFile);
-                try
+                pruned = CollectUnreferencedLocked();
+                if (pruned.Count == 0)
                 {
-                    // Create placeholder so progressive readers can open immediately before worker writes byte 0.
-                    using (var create = new FileStream(tmpFile, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite)) { }
-                }
-                catch
-                {
-                    UnregisterActiveTempFile(tmpFile);
-                    throw;
-                }
+                    long otherPending = 0;
+                    foreach (var live in _liveSlots)
+                    {
+                        if (Volatile.Read(ref live.Disposed)
+                            || Volatile.Read(ref live.Completed)
+                            || Volatile.Read(ref live.Error) != null)
+                            continue;
+                        long rem = live.ExpectedSize - Volatile.Read(ref live.WrittenBytes);
+                        if (rem > 0)
+                            otherPending += rem;
+                    }
 
-                slot = new CacheSlot(this, key, entry, password, uncompressedSize, tmpFile);
-                _slots[key] = slot;
-                _liveSlots.Add(slot);
+                    long required = DiskSpaceHelper.CalculateRequiredBytes(uncompressedSize) + otherPending;
+                    long? avail = _freeSpaceProvider(_tempDirectory);
+                    if (avail.HasValue && avail.Value < required)
+                        throw new InsufficientDiskSpaceException(required, avail.Value, _tempDirectory);
+
+                    Directory.CreateDirectory(_tempDirectory);
+                    string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..16].ToLowerInvariant();
+                    string tmpFile = Path.Combine(_tempDirectory, $"{hash}_{Guid.NewGuid():N}.pkg.tmp");
+                    RegisterActiveTempFile(tmpFile);
+                    try
+                    {
+                        // Create placeholder so progressive readers can open immediately before worker writes byte 0.
+                        using (var create = new FileStream(tmpFile, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete)) { }
+                    }
+                    catch
+                    {
+                        UnregisterActiveTempFile(tmpFile);
+                        throw;
+                    }
+
+                    slot = new CacheSlot(this, key, entry, password, uncompressedSize, tmpFile);
+                    _slots[key] = slot;
+                    _liveSlots.Add(slot);
+                    Interlocked.Increment(ref slot.RefCount);
+                    break;
+                }
             }
 
-            Interlocked.Increment(ref slot.RefCount);
+            foreach (var p in pruned)
+                p.CancelAndDelete();
         }
 
         var source = new CachedArchiveRangeSource(slot);
