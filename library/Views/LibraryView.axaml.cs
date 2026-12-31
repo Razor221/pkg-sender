@@ -3841,6 +3841,14 @@ public partial class LibraryView : UserControl
                 (ok4, reply4) = await Ps4Installer.PushRpiAsync(_m.PsIp, url, pushTitle, iconUrl);
                 if (!ok4)
                 {
+                    try
+                    {
+                        File.AppendAllText(
+                            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                                "PkgSender", "push-debug.log"),
+                            $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} [rpi] ok=False url={url} reply={reply4}\n");
+                    }
+                    catch { }
                     if (IsPushCancelled())
                     {
                         AbortCancelledPush();

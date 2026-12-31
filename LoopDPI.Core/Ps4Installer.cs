@@ -23,21 +23,29 @@ public static class Ps4Installer
         Timeout = TimeSpan.FromSeconds(15)
     };
 
-    private static async Task<string?> GetBodyAsync(string url, int ms = 3000)
+    private static async Task<(HttpStatusCode StatusCode, string Body)?> GetResponseAsync(string url, int ms = 3000)
     {
         try
         {
             using var cts = new CancellationTokenSource(ms);
             using var resp = await Http.GetAsync(url, cts.Token);
-            return await resp.Content.ReadAsStringAsync(cts.Token);
+            string body = await resp.Content.ReadAsStringAsync(cts.Token);
+            return (resp.StatusCode, body);
         }
         catch { return null; }
     }
 
-    public static async Task<bool> IsRpiOnlineAsync(string ip)
+    private static async Task<string?> GetBodyAsync(string url, int ms = 3000)
+        => (await GetResponseAsync(url, ms))?.Body;
+
+    public static async Task<bool> IsRpiOnlineAsync(string ip, int port = 12800)
     {
-        string? body = await GetBodyAsync($"http://{ip}:12800/api");
-        return body != null && body.Contains("Unsupported method") && body.Contains("fail");
+        var res = await GetResponseAsync($"http://{ip}:{port}/api");
+        if (res == null) return false;
+        var (status, body) = res.Value;
+        if (!body.Contains("fail")) return false;
+        if (body.Contains("Unsupported method")) return true;
+        return status == HttpStatusCode.MethodNotAllowed && body.Contains("must be a POST");
     }
 
     public static async Task<bool> IsGoldHenOnlineAsync(string ip)
@@ -183,29 +191,64 @@ public static class Ps4Installer
         return sb.ToString();
     }
 
-    public static async Task<(bool Ok, string Reply)> PushRpiAsync(string psIp, string fileUrl, string? name = null, string? iconUrl = null)
+    private const string NexHenRawUrlError = "Expected an absolute .pkg path or an http(s) link";
+
+    private static async Task<(HttpStatusCode StatusCode, string Body)> PostRpiJsonAsync(string url, string json)
+    {
+        using var content = new StringContent(json, Encoding.UTF8, "application/json");
+        using var resp = await Http.PostAsync(url, content);
+        string body = await resp.Content.ReadAsStringAsync();
+        return (resp.StatusCode, body);
+    }
+
+    private static string BuildRpiInstallJson(string fileUrl, string? name, string? iconUrl, bool rawScheme)
+    {
+        string pkgUrl = rawScheme
+            ? RpiEscape(fileUrl.Replace(" ", "%20"))
+            : EncodeUrlOnce(fileUrl.Replace("https://", "http://"));
+        var sb = new StringBuilder("{\"type\":\"direct\",\"packages\":[\"");
+        sb.Append(pkgUrl).Append("\"]");
+        if (!string.IsNullOrWhiteSpace(name))
+            sb.Append(",\"name\":\"").Append(RpiEscape(name)).Append('"');
+        if (!string.IsNullOrWhiteSpace(iconUrl))
+        {
+            string formattedIcon = rawScheme
+                ? RpiEscape(iconUrl.Replace(" ", "%20"))
+                : RpiEscape(EncodeUrlOnce(iconUrl));
+            sb.Append(",\"icon_url\":\"").Append(formattedIcon).Append('"');
+        }
+        sb.Append('}');
+        return sb.ToString();
+    }
+
+    public static async Task<(bool Ok, string Reply)> PushRpiAsync(
+        string psIp, string fileUrl, string? name = null, string? iconUrl = null, int port = 12800)
     {
         try
         {
+            string endpoint = $"http://{psIp}:{port}/api/install";
             // Issue #6: URLs with spaces/special chars failed on the console.
             // Packages were already percent-encoded; icon_url was not, and the
             // receiver never decoded it. Encode both exactly once so the
             // receiver's url_decode yields a usable URL either way.
-            string enc = EncodeUrlOnce(fileUrl.Replace("https://", "http://"));
             // Same shape as ConsoleClient.PushAsync: our own receiver (which
             // also answers the RPI probe) shows name/cover from these; a real
             // RPI just ignores the extra fields.
-            var sb = new StringBuilder("{\"type\":\"direct\",\"packages\":[\"");
-            sb.Append(enc).Append("\"]");
-            if (!string.IsNullOrWhiteSpace(name))
-                sb.Append(",\"name\":\"").Append(RpiEscape(name)).Append('"');
-            if (!string.IsNullOrWhiteSpace(iconUrl))
-                sb.Append(",\"icon_url\":\"").Append(RpiEscape(EncodeUrlOnce(iconUrl))).Append('"');
-            sb.Append('}');
-            string json = sb.ToString();
-            using var content = new StringContent(json, Encoding.UTF8, "application/json");
-            using var resp = await Http.PostAsync($"http://{psIp}:12800/api/install", content);
-            string body = await resp.Content.ReadAsStringAsync();
+            string json = BuildRpiInstallJson(fileUrl, name, iconUrl, rawScheme: false);
+            var (status, body) = await PostRpiJsonAsync(endpoint, json);
+
+            // nexHEN's :12800 /api/install validates raw http(s):// prefixes without
+            // calling url_decode() and rejects percent-encoded URLs with HTTP 400.
+            // Retry once using raw-scheme URLs while keeping attempt 1 untouched
+            // for flatz's classic RPI and PS5 pkg-receiver.elf.
+            if (status == HttpStatusCode.BadRequest &&
+                !body.Contains("\"success\"") &&
+                body.Contains(NexHenRawUrlError, StringComparison.Ordinal))
+            {
+                string rawJson = BuildRpiInstallJson(fileUrl, name, iconUrl, rawScheme: true);
+                (_, body) = await PostRpiJsonAsync(endpoint, rawJson);
+            }
+
             return (body.Contains("\"success\""), body);
         }
         catch (Exception ex) { return (false, ex.Message); }

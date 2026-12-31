@@ -1,0 +1,301 @@
+using System;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Tasks;
+using Xunit;
+
+namespace LoopDPI.Core.Tests;
+
+public class Ps4InstallerRpiTests
+{
+    private const string NexHenRawUrlErrorJson =
+        "{\"status\":\"fail\",\"error\":\"Expected an absolute .pkg path or an http(s) link\"}";
+
+    private sealed record RecordedRequest(string Method, string Path, string Body);
+
+    private sealed class RpiMockServer : IDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly ConcurrentQueue<RecordedRequest> _requests = new();
+
+        public int Port { get; }
+        public RecordedRequest[] Requests => _requests.ToArray();
+
+        public RpiMockServer(Func<RecordedRequest, (int Status, string Body)> respond)
+        {
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _ = AcceptLoopAsync(respond);
+        }
+
+        private async Task AcceptLoopAsync(Func<RecordedRequest, (int Status, string Body)> respond)
+        {
+            while (true)
+            {
+                TcpClient client;
+                try { client = await _listener.AcceptTcpClientAsync(); }
+                catch { return; }
+                _ = HandleAsync(client, respond);
+            }
+        }
+
+        private async Task HandleAsync(TcpClient client, Func<RecordedRequest, (int Status, string Body)> respond)
+        {
+            using (client)
+            {
+                try
+                {
+                    var stream = client.GetStream();
+                    using var ms = new MemoryStream();
+                    var buf = new byte[4096];
+                    int headerEnd = -1;
+
+                    while (headerEnd < 0)
+                    {
+                        int read = await stream.ReadAsync(buf);
+                        if (read == 0) return;
+                        ms.Write(buf, 0, read);
+                        headerEnd = FindHeaderEnd(ms.GetBuffer(), (int)ms.Length);
+                    }
+
+                    byte[] initial = ms.ToArray();
+                    string headerText = Encoding.ASCII.GetString(initial, 0, headerEnd);
+                    string[] lines = headerText.Split("\r\n", StringSplitOptions.None);
+                    string[] startParts = lines[0].Split(' ');
+                    string method = startParts.Length > 0 ? startParts[0] : "";
+                    string path = startParts.Length > 1 ? startParts[1] : "/";
+
+                    int contentLength = 0;
+                    foreach (string line in lines.Skip(1))
+                    {
+                        int colon = line.IndexOf(':');
+                        if (colon <= 0) continue;
+                        if (line[..colon].Trim().Equals("Content-Length", StringComparison.OrdinalIgnoreCase) &&
+                            int.TryParse(line[(colon + 1)..].Trim(), out int len))
+                        {
+                            contentLength = len;
+                            break;
+                        }
+                    }
+
+                    int bodyStart = headerEnd + 4;
+                    int bodyBytesHave = initial.Length - bodyStart;
+                    while (bodyBytesHave < contentLength)
+                    {
+                        int read = await stream.ReadAsync(buf);
+                        if (read == 0) break;
+                        ms.Write(buf, 0, read);
+                        bodyBytesHave += read;
+                    }
+
+                    byte[] all = ms.ToArray();
+                    int bodyLen = Math.Min(contentLength, Math.Max(0, all.Length - bodyStart));
+                    string body = Encoding.UTF8.GetString(all, bodyStart, bodyLen);
+
+                    var req = new RecordedRequest(method, path, body);
+                    _requests.Enqueue(req);
+
+                    var (status, respBody) = respond(req);
+                    byte[] payload = Encoding.UTF8.GetBytes(respBody);
+                    string reason = status switch
+                    {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        404 => "Not Found",
+                        405 => "Method Not Allowed",
+                        500 => "Internal Server Error",
+                        _ => "Error"
+                    };
+                    string head = $"HTTP/1.1 {status} {reason}\r\n" +
+                                  "Content-Type: application/json\r\n" +
+                                  $"Content-Length: {payload.Length}\r\n" +
+                                  "Connection: close\r\n\r\n";
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(head));
+                    await stream.WriteAsync(payload);
+                    await stream.FlushAsync();
+                }
+                catch { }
+            }
+        }
+
+        private static int FindHeaderEnd(byte[] data, int length)
+        {
+            for (int i = 0; i + 3 < length; i++)
+            {
+                if (data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n')
+                    return i;
+            }
+            return -1;
+        }
+
+        public void Dispose() => _listener.Stop();
+    }
+
+    [Fact]
+    public async Task PushRpiAsync_FlatzMock_SucceedsOnFirstAttemptWithEncodedUrls()
+    {
+        const string pkgUrl = "http://10.0.0.10:9898/pkg/My Game.pkg";
+        const string iconUrl = "http://10.0.0.10:9898/icon/My Cover.png";
+        const string gameName = "Test \"Game\"";
+
+        using var server = new RpiMockServer(req =>
+        {
+            if (req.Method != "POST" || req.Path != "/api/install")
+                return (404, "{\"status\":\"fail\",\"error\":\"Not found\"}");
+
+            using var doc = JsonDocument.Parse(req.Body);
+            var root = doc.RootElement;
+            string type = root.GetProperty("type").GetString() ?? "";
+            string firstPkg = root.GetProperty("packages")[0].GetString() ?? "";
+            string icon = root.GetProperty("icon_url").GetString() ?? "";
+            string name = root.GetProperty("name").GetString() ?? "";
+
+            bool valid = type == "direct" &&
+                         firstPkg.StartsWith("http%3A%2F%2F", StringComparison.Ordinal) &&
+                         firstPkg == Uri.EscapeDataString(pkgUrl) &&
+                         icon == Uri.EscapeDataString(iconUrl) &&
+                         name == gameName;
+
+            return valid
+                ? (200, "{\"status\":\"success\",\"task_id\":1}")
+                : (400, "{\"status\":\"fail\",\"error\":\"Bad encoded payload\"}");
+        });
+
+        var (ok, reply) = await Ps4Installer.PushRpiAsync(
+            "127.0.0.1", pkgUrl, gameName, iconUrl, port: server.Port);
+
+        Assert.True(ok);
+        Assert.Contains("\"success\"", reply);
+        Assert.Single(server.Requests);
+        Assert.Equal("POST", server.Requests[0].Method);
+        Assert.Equal("/api/install", server.Requests[0].Path);
+    }
+
+    [Fact]
+    public async Task PushRpiAsync_NexHenMock_RetriesOnceWithRawSchemeUrlsAndSucceeds()
+    {
+        const string pkgUrl = "http://10.0.0.10:9898/pkg/My Game.pkg";
+        const string iconUrl = "http://10.0.0.10:9898/icon/My Cover.png";
+        const string gameName = "NexHEN Game";
+
+        using var server = new RpiMockServer(req =>
+        {
+            if (req.Method != "POST" || req.Path != "/api/install")
+                return (404, "{\"status\":\"fail\",\"error\":\"Not found\"}");
+
+            using var doc = JsonDocument.Parse(req.Body);
+            string firstPkg = doc.RootElement.GetProperty("packages")[0].GetString() ?? "";
+            bool isRawHttp = (firstPkg.StartsWith("http://", StringComparison.Ordinal) ||
+                              firstPkg.StartsWith("https://", StringComparison.Ordinal)) &&
+                             !firstPkg.Contains(' ');
+
+            return isRawHttp
+                ? (200, "{\"status\":\"success\",\"task_id\":42}")
+                : (400, NexHenRawUrlErrorJson);
+        });
+
+        var (ok, reply) = await Ps4Installer.PushRpiAsync(
+            "127.0.0.1", pkgUrl, gameName, iconUrl, port: server.Port);
+
+        Assert.True(ok);
+        Assert.Contains("\"success\"", reply);
+        Assert.Equal(2, server.Requests.Length);
+
+        using (var firstDoc = JsonDocument.Parse(server.Requests[0].Body))
+        {
+            var root = firstDoc.RootElement;
+            Assert.StartsWith("http%3A%2F%2F", root.GetProperty("packages")[0].GetString());
+            Assert.StartsWith("http%3A%2F%2F", root.GetProperty("icon_url").GetString());
+        }
+
+        using (var secondDoc = JsonDocument.Parse(server.Requests[1].Body))
+        {
+            var root = secondDoc.RootElement;
+            Assert.Equal("http://10.0.0.10:9898/pkg/My%20Game.pkg", root.GetProperty("packages")[0].GetString());
+            Assert.Equal("http://10.0.0.10:9898/icon/My%20Cover.png", root.GetProperty("icon_url").GetString());
+            Assert.Equal(gameName, root.GetProperty("name").GetString());
+        }
+    }
+
+    [Fact]
+    public async Task PushRpiAsync_NexHenMock_PreservesHttpsSchemeOnRetry()
+    {
+        const string pkgUrl = "https://10.0.0.10:9898/pkg/My Game.pkg";
+        const string iconUrl = "https://10.0.0.10:9898/icon/My Cover.png";
+
+        using var server = new RpiMockServer(req =>
+        {
+            using var doc = JsonDocument.Parse(req.Body);
+            string firstPkg = doc.RootElement.GetProperty("packages")[0].GetString() ?? "";
+            bool isRawHttp = (firstPkg.StartsWith("http://", StringComparison.Ordinal) ||
+                              firstPkg.StartsWith("https://", StringComparison.Ordinal)) &&
+                             !firstPkg.Contains(' ');
+
+            return isRawHttp
+                ? (200, "{\"status\":\"success\",\"task_id\":99}")
+                : (400, NexHenRawUrlErrorJson);
+        });
+
+        var (ok, reply) = await Ps4Installer.PushRpiAsync(
+            "127.0.0.1", pkgUrl, "HTTPS Game", iconUrl, port: server.Port);
+
+        Assert.True(ok);
+        Assert.Contains("\"success\"", reply);
+        Assert.Equal(2, server.Requests.Length);
+
+        using (var firstDoc = JsonDocument.Parse(server.Requests[0].Body))
+        {
+            Assert.StartsWith("http%3A%2F%2F", firstDoc.RootElement.GetProperty("packages")[0].GetString());
+        }
+
+        using (var secondDoc = JsonDocument.Parse(server.Requests[1].Body))
+        {
+            var root = secondDoc.RootElement;
+            Assert.Equal("https://10.0.0.10:9898/pkg/My%20Game.pkg", root.GetProperty("packages")[0].GetString());
+            Assert.Equal("https://10.0.0.10:9898/icon/My%20Cover.png", root.GetProperty("icon_url").GetString());
+        }
+    }
+
+    [Theory]
+    [InlineData(500, "{\"status\":\"fail\",\"error\":\"Internal error\"}")]
+    [InlineData(400, "{\"status\":\"fail\",\"error\":\"Invalid JSON\"}")]
+    [InlineData(200, NexHenRawUrlErrorJson)]
+    public async Task PushRpiAsync_UnrelatedErrors_DoesNotRetry(int status, string responseBody)
+    {
+        using var server = new RpiMockServer(_ => (status, responseBody));
+
+        var (ok, reply) = await Ps4Installer.PushRpiAsync(
+            "127.0.0.1", "http://10.0.0.10:9898/pkg/Game.pkg", "Game", port: server.Port);
+
+        Assert.False(ok);
+        Assert.Equal(responseBody, reply);
+        Assert.Single(server.Requests);
+    }
+
+    [Theory]
+    [InlineData(200, "{\"status\":\"fail\",\"error\":\"Unsupported method\"}", true)]
+    [InlineData(500, "{\"status\":\"fail\",\"error\":\"Unsupported method\"}", true)]
+    [InlineData(405, "{\"status\":\"fail\",\"error\":\"This request must be a POST\"}", true)]
+    [InlineData(200, "<html>not rpi</html>", false)]
+    [InlineData(404, "{\"status\":\"fail\",\"error\":\"Not found\"}", false)]
+    [InlineData(200, "{\"status\":\"fail\",\"error\":\"This request must be a POST\"}", false)]
+    [InlineData(405, "{\"error\":\"This request must be a POST\"}", false)]
+    public async Task IsRpiOnlineAsync_RecognizesFlatzAndNexHenAndRejectsNonRpi(
+        int status, string responseBody, bool expected)
+    {
+        using var server = new RpiMockServer(_ => (status, responseBody));
+
+        bool online = await Ps4Installer.IsRpiOnlineAsync("127.0.0.1", port: server.Port);
+
+        Assert.Equal(expected, online);
+        Assert.Single(server.Requests);
+        Assert.Equal("GET", server.Requests[0].Method);
+        Assert.Equal("/api", server.Requests[0].Path);
+    }
+}
