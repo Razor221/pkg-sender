@@ -5,10 +5,34 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace LoopDPI.Core;
+
+public enum Ps4InstallMethod
+{
+    Unknown,
+    FlatzRpi,
+    NexHen,
+    GoldHen,
+}
+
+public readonly record struct Ps4RpiPushResult(
+    bool Ok,
+    string Reply,
+    Ps4InstallMethod Method,
+    long? TaskId,
+    string? TargetUrl)
+{
+    // Preserves source compatibility for existing 2-tuple deconstructions in droid/, ios/, PushAutoAsync, and tests.
+    public void Deconstruct(out bool ok, out string reply)
+    {
+        ok = Ok;
+        reply = Reply;
+    }
+}
 
 /// <summary>
 /// PS4 install paths, ported from marcussacana/DirectPackageInstaller:
@@ -221,12 +245,58 @@ public static class Ps4Installer
         return sb.ToString();
     }
 
-    public static async Task<(bool Ok, string Reply)> PushRpiAsync(
+    public static Action<string>? ControlLog { get; set; }
+    private static readonly object _ctrlLogLock = new();
+
+    private static string TruncateForLog(string? s, int max = 160)
+    {
+        if (string.IsNullOrEmpty(s))
+            return "";
+        string flat = s.Replace("\r", " ").Replace("\n", " ").Trim();
+        return flat.Length > max ? flat[..max] + "…" : flat;
+    }
+
+    private static void LogCtrl(string message)
+    {
+        string line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} [rpi-ctrl] {message}";
+        try { ControlLog?.Invoke(line); } catch { }
+        try
+        {
+            string dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PkgSender");
+            Directory.CreateDirectory(dir);
+            string path = Path.Combine(dir, "push-debug.log");
+            lock (_ctrlLogLock)
+                File.AppendAllText(path, line + "\n");
+        }
+        catch { }
+    }
+
+    private static long? TryParseTaskId(string body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return null;
+            if (!doc.RootElement.TryGetProperty("task_id", out var el))
+                return null;
+            if (el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out long id))
+                return id;
+            if (el.ValueKind == JsonValueKind.String && long.TryParse(el.GetString(), out long strId))
+                return strId;
+        }
+        catch { }
+        return null;
+    }
+
+    public static async Task<Ps4RpiPushResult> PushRpiAsync(
         string psIp, string fileUrl, string? name = null, string? iconUrl = null, int port = 12800)
     {
         try
         {
             string endpoint = $"http://{psIp}:{port}/api/install";
+            string rawUrl = fileUrl.Replace(" ", "%20");
             // Issue #6: URLs with spaces/special chars failed on the console.
             // Packages were already percent-encoded; icon_url was not, and the
             // receiver never decoded it. Encode both exactly once so the
@@ -247,12 +317,213 @@ public static class Ps4Installer
             {
                 string rawJson = BuildRpiInstallJson(fileUrl, name, iconUrl, rawScheme: true);
                 (_, body) = await PostRpiJsonAsync(endpoint, rawJson);
+                bool rawOk = body.Contains("\"success\"");
+                return new Ps4RpiPushResult(
+                    rawOk,
+                    body,
+                    rawOk ? Ps4InstallMethod.NexHen : Ps4InstallMethod.Unknown,
+                    null,
+                    rawOk ? rawUrl : null);
             }
 
-            return (body.Contains("\"success\""), body);
+            bool ok = body.Contains("\"success\"");
+            if (!ok)
+                return new Ps4RpiPushResult(false, body, Ps4InstallMethod.Unknown, null, null);
+
+            long? taskId = TryParseTaskId(body);
+            if (!taskId.HasValue &&
+                (body.Contains("Queued", StringComparison.OrdinalIgnoreCase) ||
+                 body.Contains("already_queued", StringComparison.OrdinalIgnoreCase)))
+            {
+                return new Ps4RpiPushResult(true, body, Ps4InstallMethod.NexHen, null, rawUrl);
+            }
+
+            return new Ps4RpiPushResult(true, body, Ps4InstallMethod.FlatzRpi, taskId, null);
         }
-        catch (Exception ex) { return (false, ex.Message); }
+        catch (Exception ex)
+        {
+            return new Ps4RpiPushResult(false, ex.Message, Ps4InstallMethod.Unknown, null, null);
+        }
     }
+
+    public static async Task<long?> FindNexHenTaskIdAsync(
+        string ps4Ip, string targetUrl, CancellationToken ct = default, int port = 12800)
+    {
+        if (string.IsNullOrWhiteSpace(targetUrl))
+            return null;
+        string trimmed = targetUrl.Trim();
+        string encodedSpaces = trimmed.Replace(" ", "%20");
+        string url = $"http://{ps4Ip}:{port}/state";
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(5));
+            using var resp = await Http.GetAsync(url, cts.Token);
+            string body = await resp.Content.ReadAsStringAsync(cts.Token);
+            if (!resp.IsSuccessStatusCode)
+            {
+                LogCtrl($"nexhen /state find target={TruncateForLog(trimmed, 100)} -> HTTP {(int)resp.StatusCode} {TruncateForLog(body)}");
+                return null;
+            }
+
+            long? bestId = null;
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("items", out var items) &&
+                items.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in items.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object)
+                        continue;
+                    if (!item.TryGetProperty("target", out var targetEl) || targetEl.ValueKind != JsonValueKind.String)
+                        continue;
+                    string itemTarget = (targetEl.GetString() ?? "").Trim();
+                    if (!itemTarget.Equals(trimmed, StringComparison.OrdinalIgnoreCase) &&
+                        !itemTarget.Equals(encodedSpaces, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (!item.TryGetProperty("id", out var idEl))
+                        continue;
+                    long parsedId;
+                    if (idEl.ValueKind == JsonValueKind.Number && idEl.TryGetInt64(out parsedId)) { }
+                    else if (idEl.ValueKind == JsonValueKind.String && long.TryParse(idEl.GetString(), out parsedId)) { }
+                    else continue;
+
+                    if (!bestId.HasValue || parsedId > bestId.Value)
+                        bestId = parsedId;
+                }
+            }
+
+            LogCtrl($"nexhen /state find target={TruncateForLog(trimmed, 100)} -> {(bestId.HasValue ? $"id={bestId.Value}" : "not-found")}");
+            return bestId;
+        }
+        catch (Exception ex)
+        {
+            LogCtrl($"nexhen /state find target={TruncateForLog(trimmed, 100)} -> ERR {ex.GetType().Name}: {TruncateForLog(ex.Message)}");
+            return null;
+        }
+    }
+
+    public static async Task<string?> GetNexHenTaskStateAsync(
+        string ps4Ip, long taskId, CancellationToken ct = default, int port = 12800)
+    {
+        string url = $"http://{ps4Ip}:{port}/state";
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(5));
+            using var resp = await Http.GetAsync(url, cts.Token);
+            string body = await resp.Content.ReadAsStringAsync(cts.Token);
+            if (!resp.IsSuccessStatusCode)
+            {
+                LogCtrl($"nexhen /state id={taskId} -> HTTP {(int)resp.StatusCode} {TruncateForLog(body)}");
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("items", out var items) &&
+                items.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in items.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object)
+                        continue;
+                    if (!item.TryGetProperty("id", out var idEl))
+                        continue;
+                    long parsedId;
+                    if (idEl.ValueKind == JsonValueKind.Number && idEl.TryGetInt64(out parsedId)) { }
+                    else if (idEl.ValueKind == JsonValueKind.String && long.TryParse(idEl.GetString(), out parsedId)) { }
+                    else continue;
+
+                    if (parsedId != taskId)
+                        continue;
+                    string? state = item.TryGetProperty("state", out var stateEl) && stateEl.ValueKind == JsonValueKind.String
+                        ? stateEl.GetString()
+                        : null;
+                    LogCtrl($"nexhen /state id={taskId} -> state={state ?? "null"}");
+                    return state;
+                }
+            }
+
+            LogCtrl($"nexhen /state id={taskId} -> not-found");
+            return null;
+        }
+        catch (Exception ex)
+        {
+            LogCtrl($"nexhen /state id={taskId} -> ERR {ex.GetType().Name}: {TruncateForLog(ex.Message)}");
+            return null;
+        }
+    }
+
+    private static async Task<(bool Ok, string Reply)> PostNexHenActionAsync(
+        string ps4Ip, string action, long taskId, TimeSpan timeout, CancellationToken ct, int port)
+    {
+        string url = $"http://{ps4Ip}:{port}/{action}?id={taskId}";
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(timeout);
+            using var content = new ByteArrayContent(Array.Empty<byte>());
+            using var resp = await Http.PostAsync(url, content, cts.Token);
+            string body = await resp.Content.ReadAsStringAsync(cts.Token);
+            bool ok = resp.StatusCode == HttpStatusCode.OK;
+            LogCtrl($"nexhen /{action}?id={taskId} -> HTTP {(int)resp.StatusCode} ok={ok} {TruncateForLog(body)}");
+            return (ok, body);
+        }
+        catch (Exception ex)
+        {
+            LogCtrl($"nexhen /{action}?id={taskId} -> ERR {ex.GetType().Name}: {TruncateForLog(ex.Message)}");
+            return (false, ex.Message);
+        }
+    }
+
+    public static Task<(bool Ok, string Reply)> PauseNexHenTaskAsync(
+        string ps4Ip, long taskId, CancellationToken ct = default, int port = 12800)
+        => PostNexHenActionAsync(ps4Ip, "pause", taskId, TimeSpan.FromSeconds(5), ct, port);
+
+    public static Task<(bool Ok, string Reply)> ResumeNexHenTaskAsync(
+        string ps4Ip, long taskId, CancellationToken ct = default, int port = 12800)
+        => PostNexHenActionAsync(ps4Ip, "resume", taskId, TimeSpan.FromSeconds(5), ct, port);
+
+    public static Task<(bool Ok, string Reply)> RetryNexHenTaskAsync(
+        string ps4Ip, long taskId, CancellationToken ct = default, int port = 12800)
+        => PostNexHenActionAsync(ps4Ip, "retry", taskId, TimeSpan.FromSeconds(5), ct, port);
+
+    public static Task<(bool Ok, string Reply)> CancelNexHenTaskAsync(
+        string ps4Ip, long taskId, CancellationToken ct = default, int port = 12800)
+        => PostNexHenActionAsync(ps4Ip, "cancel", taskId, TimeSpan.FromSeconds(3), ct, port);
+
+    private static async Task<(bool Ok, string Reply)> PostFlatzActionAsync(
+        string ps4Ip, string path, long taskId, CancellationToken ct, int port)
+    {
+        string url = $"http://{ps4Ip}:{port}{path}";
+        string json = $"{{\"task_id\":{taskId}}}";
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(5));
+            using var content = new StringContent(json, Encoding.UTF8, "application/json");
+            using var resp = await Http.PostAsync(url, content, cts.Token);
+            string body = await resp.Content.ReadAsStringAsync(cts.Token);
+            bool ok = resp.IsSuccessStatusCode && body.Contains("\"success\"", StringComparison.Ordinal);
+            LogCtrl($"flatz {path} task_id={taskId} -> HTTP {(int)resp.StatusCode} ok={ok} {TruncateForLog(body)}");
+            return (ok, body);
+        }
+        catch (Exception ex)
+        {
+            LogCtrl($"flatz {path} task_id={taskId} -> ERR {ex.GetType().Name}: {TruncateForLog(ex.Message)}");
+            return (false, ex.Message);
+        }
+    }
+
+    public static Task<(bool Ok, string Reply)> PauseFlatzTaskAsync(
+        string ps4Ip, long taskId, CancellationToken ct = default, int port = 12800)
+        => PostFlatzActionAsync(ps4Ip, "/api/pause_task", taskId, ct, port);
+
+    public static Task<(bool Ok, string Reply)> ResumeFlatzTaskAsync(
+        string ps4Ip, long taskId, CancellationToken ct = default, int port = 12800)
+        => PostFlatzActionAsync(ps4Ip, "/api/resume_task", taskId, ct, port);
 
     private static string RpiEscape(string s) =>
         s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", " ").Replace("\n", " ");

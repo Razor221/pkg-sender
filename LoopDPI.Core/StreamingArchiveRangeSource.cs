@@ -35,9 +35,9 @@ public sealed class StreamingBackpressureException : IOException
 /// Uses:
 /// 1) A lazy-allocated pinned RAM prefix (default 16 MiB) so PS4 header/digest/icon
 ///    probes and offset-0 restarts never reset decompression.
-/// 2) A bounded rolling RAM ring buffer (default 64 MiB: 48 MiB read-ahead + 16 MiB
-///    retry history reserve) with lazy eviction and backpressure so memory stays
-///    bounded (&lt;100 MiB total) while keeping recent retry history cached behind
+/// 2) A bounded rolling RAM ring buffer (default 96 MiB: 48 MiB read-ahead + 48 MiB
+///    retry/rollback history reserve) with lazy eviction and backpressure so memory stays
+///    bounded (~112 MiB total) while keeping recent retry history cached behind
 ///    the slowest reader.
 /// 3) Generation-guarded transparent reopen + fast-forward on backward seeks behind
 ///    the ring window and bounded recovery from transient I/O errors.
@@ -45,7 +45,7 @@ public sealed class StreamingBackpressureException : IOException
 public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
 {
     public const int DefaultPrefixCapacity = 16 * 1024 * 1024;
-    public const int DefaultRingCapacity = 64 * 1024 * 1024;
+    public const int DefaultRingCapacity = 96 * 1024 * 1024;
     public const long DefaultMaxForwardSkipBytes = 64L * 1024 * 1024;
     public const long DefaultSingleReaderForwardSkipBytes = 1L << 30;
 
@@ -60,7 +60,7 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
     private readonly int _prefixCapacity;
     private readonly int _ringCapacity;
     private readonly long _maxForwardSkipBytes;
-    private readonly long _singleReaderForwardSkipBytes;
+    private long _singleReaderForwardSkipBytes;
     private readonly bool _isMultiVolume;
 
     private readonly object _sync = new();
@@ -72,6 +72,7 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
     private long _writtenBytes;
     private long _lastReaderPosition = -1;
     private long _lastReaderUnregisteredTickMs = -1;
+    private bool _readAheadPaused;
 
     private readonly List<ReaderState> _activeReaders = new();
     private readonly CancellationTokenSource _disposeCts = new();
@@ -149,8 +150,35 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
     public bool IsCompleted => Volatile.Read(ref _eof);
     public Exception? Error { get { lock (_sync) return _error; } }
     public int ActiveReaderCount { get { lock (_sync) return _activeReaders.Count; } }
+    public bool IsReadAheadPaused { get { lock (_sync) return _readAheadPaused; } }
 
-    private long GetHistoryReserve() => Math.Min(16L * 1024 * 1024, _ringCapacity / 4);
+    public void PauseReadAhead()
+    {
+        lock (_sync)
+            _readAheadPaused = true;
+    }
+
+    public void ResumeReadAhead()
+    {
+        lock (_sync)
+        {
+            if (!_readAheadPaused)
+                return;
+            _readAheadPaused = false;
+            PulseSpaceLocked();
+        }
+    }
+
+    internal void EnsureSingleReaderForwardSkipBudget(long targetOffset)
+    {
+        lock (_sync)
+        {
+            if (targetOffset > _singleReaderForwardSkipBytes)
+                _singleReaderForwardSkipBytes = targetOffset;
+        }
+    }
+
+    private long GetHistoryReserve() => Math.Min(48L * 1024 * 1024, _ringCapacity / 2);
 
     /// <summary>
     /// Starts decompression and waits until the pinned RAM prefix is filled up to
@@ -190,7 +218,13 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
                     }
                     else
                     {
-                        EnsureStartedLocked();
+                        if (_readAheadPaused)
+            {
+                _readAheadPaused = false;
+                PulseSpaceLocked();
+            }
+
+            EnsureStartedLocked();
                         waitTask = _dataSignal.Task;
                     }
                 }
@@ -253,6 +287,12 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
                         offset,
                         $"Seek to {offset} exceeds forward-skip budget ({skipBudget} bytes ahead of {baseline}).");
                 }
+            }
+
+            if (_readAheadPaused)
+            {
+                _readAheadPaused = false;
+                PulseSpaceLocked();
             }
 
             EnsureStartedLocked();
@@ -506,57 +546,65 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
                 if (_disposed || ct.IsCancellationRequested || gen != _workerGen)
                     return;
 
-                _ring ??= new byte[_ringCapacity];
-
-                long used = _writtenBytes - _ringStart;
-                // Lazy eviction: only advance _ringStart when the ring is full, and evict
-                // only enough to absorb the incoming chunk so retry history stays cached.
-                if (used >= _ringCapacity)
+                if (_readAheadPaused && _activeReaders.Count == 0)
                 {
-                    long floor = ComputeSafeRingFloorLocked();
-                    long maxAdvance = Math.Min(remaining, _ringCapacity);
-                    long targetStart = Math.Min(floor, _ringStart + maxAdvance);
-                    if (targetStart > _ringStart)
+                    waitSpace = _spaceSignal.Task;
+                }
+                else
+                {
+                    _ring ??= new byte[_ringCapacity];
+
+                    long used = _writtenBytes - _ringStart;
+                    // Lazy eviction: only advance _ringStart when the ring is full, and evict
+                    // only enough to absorb the incoming chunk so retry history stays cached.
+                    if (used >= _ringCapacity && !_readAheadPaused)
                     {
-                        _ringStart = Math.Min(targetStart, _writtenBytes);
-                        used = _writtenBytes - _ringStart;
+                        long floor = ComputeSafeRingFloorLocked();
+                        long maxAdvance = Math.Min(remaining, _ringCapacity);
+                        long targetStart = Math.Min(floor, _ringStart + maxAdvance);
+                        if (targetStart > _ringStart)
+                        {
+                            _ringStart = Math.Min(targetStart, _writtenBytes);
+                            used = _writtenBytes - _ringStart;
+                        }
                     }
-                }
 
-                long free = _ringCapacity - used;
-                if (free > 0)
-                {
-                    int take = (int)Math.Min(remaining, free);
-                    int ringIdx = (int)(_writtenBytes % _ringCapacity);
-                    int first = Math.Min(take, _ringCapacity - ringIdx);
-                    Buffer.BlockCopy(src, offset, _ring, ringIdx, first);
-                    int second = take - first;
-                    if (second > 0)
-                        Buffer.BlockCopy(src, offset + first, _ring, 0, second);
-
-                    _writtenBytes += take;
-                    if (_writtenBytes > _lastErrorStreamPos)
+                    long free = _ringCapacity - used;
+                    if (free > 0 && !_readAheadPaused)
                     {
-                        _transientRetryCount = 0;
-                        _recoveringError = null;
+                        int take = (int)Math.Min(remaining, free);
+                        int ringIdx = (int)(_writtenBytes % _ringCapacity);
+                        int first = Math.Min(take, _ringCapacity - ringIdx);
+                        Buffer.BlockCopy(src, offset, _ring, ringIdx, first);
+                        int second = take - first;
+                        if (second > 0)
+                            Buffer.BlockCopy(src, offset + first, _ring, 0, second);
+
+                        _writtenBytes += take;
+                        if (_writtenBytes > _lastErrorStreamPos)
+                        {
+                            _transientRetryCount = 0;
+                            _recoveringError = null;
+                        }
+                        offset += take;
+                        remaining -= take;
+                        PulseDataLocked();
+                        continue;
                     }
-                    offset += take;
-                    remaining -= take;
-                    PulseDataLocked();
-                    continue;
-                }
 
-                long minActive = GetMinActiveRingReaderLocked();
-                if (minActive != long.MaxValue
-                    && _lastReaderPosition >= _prefixCapacity
-                    && _lastReaderPosition < minActive
-                    && _lastReaderUnregisteredTickMs >= 0)
-                {
-                    long rem = LastReaderPinMs - (Environment.TickCount64 - _lastReaderUnregisteredTickMs);
-                    waitTimeoutMs = rem > 0 ? (int)Math.Min(rem + 10, int.MaxValue) : 1;
-                }
+                    long minActive = GetMinActiveRingReaderLocked();
+                    if (!_readAheadPaused
+                        && minActive != long.MaxValue
+                        && _lastReaderPosition >= _prefixCapacity
+                        && _lastReaderPosition < minActive
+                        && _lastReaderUnregisteredTickMs >= 0)
+                    {
+                        long rem = LastReaderPinMs - (Environment.TickCount64 - _lastReaderUnregisteredTickMs);
+                        waitTimeoutMs = rem > 0 ? (int)Math.Min(rem + 10, int.MaxValue) : 1;
+                    }
 
-                waitSpace = _spaceSignal.Task;
+                    waitSpace = _spaceSignal.Task;
+                }
             }
 
             if (waitTimeoutMs == Timeout.Infinite)

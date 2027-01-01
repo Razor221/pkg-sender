@@ -54,7 +54,8 @@ public static class ArchiveSourceFactory
         ArchiveCacheManager? cacheManager = null,
         string? password = null,
         int prefixCapacityBytes = StreamingArchiveRangeSource.DefaultPrefixCapacity,
-        int ringCapacityBytes = StreamingArchiveRangeSource.DefaultRingCapacity)
+        int ringCapacityBytes = StreamingArchiveRangeSource.DefaultRingCapacity,
+        long? singleReaderForwardSkipBytes = null)
     {
         if (entry == null)
             throw new ArgumentNullException(nameof(entry));
@@ -80,7 +81,13 @@ public static class ArchiveSourceFactory
         }
 
         // 3) Default: zero-temp bounded-RAM live streaming (forced single piece).
-        var streaming = new StreamingArchiveRangeSource(entry, uncompressedSize, password, prefixCapacityBytes, ringCapacityBytes);
+        var streaming = new StreamingArchiveRangeSource(
+            entry,
+            uncompressedSize,
+            password,
+            prefixCapacityBytes,
+            ringCapacityBytes,
+            singleReaderForwardSkipBytes: singleReaderForwardSkipBytes);
         return new ArchiveSourceLease(streaming, ArchiveServeMode.LiveStream, recommendedSplitCount: 1, owned: streaming);
     }
 }

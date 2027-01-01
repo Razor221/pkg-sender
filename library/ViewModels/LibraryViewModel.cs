@@ -200,7 +200,7 @@ public sealed class QueueItem : ReactiveObject
     public string PauseText => IsPaused ? "▶" : "⏸";
 
     /// <summary>Pause only makes sense before the row is done.</summary>
-    public bool CanPause => State is "queued" or "sending" or "copying";
+    public bool CanPause => State is "queued" or "preparing" or "extracting" or "sending" or "copying";
 }
 
 /// <summary>One game folder in the DLC section (a base game and its DLC files).</summary>

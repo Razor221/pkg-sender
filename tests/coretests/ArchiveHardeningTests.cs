@@ -674,6 +674,8 @@ public class ArchiveHardeningTests : IDisposable
             using var resp = await _http.SendAsync(req);
             Assert.Equal(HttpStatusCode.PartialContent, resp.StatusCode);
             _ = await resp.Content.ReadAsByteArrayAsync();
+            for (int i = 0; i < 40 && srv.ActiveRequestsFor("cov") != 0; i++)
+                await Task.Delay(10);
         }
 
         // Duplicate header + tail with big middle gap: ServedFor >= size && MaxEnd == size-1, MUST be false!
@@ -1249,8 +1251,8 @@ public class ArchiveHardeningTests : IDisposable
     public async Task StreamingArchiveRangeSource_FullRingDrop_BackwardRetryInsideHistoryReserve_ZeroReopens()
     {
         const int prefixCap = 64 * 1024;
-        const int ringCap = 512 * 1024; // historyReserve = min(16 MiB, ringCap / 4) = 128 KiB
-        const int historyReserve = ringCap / 4;
+        const int ringCap = 512 * 1024; // historyReserve = min(48 MiB, ringCap / 2) = 256 KiB
+        const int historyReserve = ringCap / 2;
         var data = BuildPattern(prefixCap + ringCap * 4);
         string zipPath = CreateZip("h1_history.zip", CompressionLevel.Optimal, ("h1.pkg", data));
         var entry = new ArchiveEntryRef(zipPath, "h1.pkg", ArchiveKind.Zip, new[] { zipPath });
@@ -1578,6 +1580,8 @@ public class ArchiveHardeningTests : IDisposable
             using var resp = await _http.SendAsync(req);
             Assert.Equal(HttpStatusCode.PartialContent, resp.StatusCode);
             _ = await resp.Content.ReadAsByteArrayAsync();
+            for (int i = 0; i < 40 && srv.ActiveRequestsFor(id) != 0; i++)
+                await Task.Delay(10);
         }
 
         // maxTailSlack = min(64 KiB, 200_000 / 200) = 1_000 bytes.

@@ -167,11 +167,14 @@ public class Ps4InstallerRpiTests
                 : (400, "{\"status\":\"fail\",\"error\":\"Bad encoded payload\"}");
         });
 
-        var (ok, reply) = await Ps4Installer.PushRpiAsync(
+        var res = await Ps4Installer.PushRpiAsync(
             "127.0.0.1", pkgUrl, gameName, iconUrl, port: server.Port);
 
-        Assert.True(ok);
-        Assert.Contains("\"success\"", reply);
+        Assert.True(res.Ok);
+        Assert.Contains("\"success\"", res.Reply);
+        Assert.Equal(Ps4InstallMethod.FlatzRpi, res.Method);
+        Assert.Equal(1L, res.TaskId);
+        Assert.Null(res.TargetUrl);
         Assert.Single(server.Requests);
         Assert.Equal("POST", server.Requests[0].Method);
         Assert.Equal("/api/install", server.Requests[0].Path);
@@ -200,11 +203,14 @@ public class Ps4InstallerRpiTests
                 : (400, NexHenRawUrlErrorJson);
         });
 
-        var (ok, reply) = await Ps4Installer.PushRpiAsync(
+        var res = await Ps4Installer.PushRpiAsync(
             "127.0.0.1", pkgUrl, gameName, iconUrl, port: server.Port);
 
-        Assert.True(ok);
-        Assert.Contains("\"success\"", reply);
+        Assert.True(res.Ok);
+        Assert.Contains("\"success\"", res.Reply);
+        Assert.Equal(Ps4InstallMethod.NexHen, res.Method);
+        Assert.Null(res.TaskId);
+        Assert.Equal("http://10.0.0.10:9898/pkg/My%20Game.pkg", res.TargetUrl);
         Assert.Equal(2, server.Requests.Length);
 
         using (var firstDoc = JsonDocument.Parse(server.Requests[0].Body))
@@ -242,11 +248,14 @@ public class Ps4InstallerRpiTests
                 : (400, NexHenRawUrlErrorJson);
         });
 
-        var (ok, reply) = await Ps4Installer.PushRpiAsync(
+        var res = await Ps4Installer.PushRpiAsync(
             "127.0.0.1", pkgUrl, "HTTPS Game", iconUrl, port: server.Port);
 
-        Assert.True(ok);
-        Assert.Contains("\"success\"", reply);
+        Assert.True(res.Ok);
+        Assert.Contains("\"success\"", res.Reply);
+        Assert.Equal(Ps4InstallMethod.NexHen, res.Method);
+        Assert.Null(res.TaskId);
+        Assert.Equal("https://10.0.0.10:9898/pkg/My%20Game.pkg", res.TargetUrl);
         Assert.Equal(2, server.Requests.Length);
 
         using (var firstDoc = JsonDocument.Parse(server.Requests[0].Body))
@@ -270,11 +279,14 @@ public class Ps4InstallerRpiTests
     {
         using var server = new RpiMockServer(_ => (status, responseBody));
 
-        var (ok, reply) = await Ps4Installer.PushRpiAsync(
+        var res = await Ps4Installer.PushRpiAsync(
             "127.0.0.1", "http://10.0.0.10:9898/pkg/Game.pkg", "Game", port: server.Port);
 
-        Assert.False(ok);
-        Assert.Equal(responseBody, reply);
+        Assert.False(res.Ok);
+        Assert.Equal(responseBody, res.Reply);
+        Assert.Equal(Ps4InstallMethod.Unknown, res.Method);
+        Assert.Null(res.TaskId);
+        Assert.Null(res.TargetUrl);
         Assert.Single(server.Requests);
     }
 
@@ -297,5 +309,126 @@ public class Ps4InstallerRpiTests
         Assert.Single(server.Requests);
         Assert.Equal("GET", server.Requests[0].Method);
         Assert.Equal("/api", server.Requests[0].Path);
+    }
+
+    [Fact]
+    public async Task PushRpiAsync_NexHenDirectQueuedWithoutTaskId_ClassifiesAsNexHen()
+    {
+        const string pkgUrl = "http://10.0.0.10:9898/pkg/My Game.pkg";
+        using var server = new RpiMockServer(_ =>
+            (200, "{\"status\":\"success\",\"message\":\"Queued\",\"already_queued\":false}"));
+
+        var res = await Ps4Installer.PushRpiAsync("127.0.0.1", pkgUrl, "Game", port: server.Port);
+
+        Assert.True(res.Ok);
+        Assert.Equal(Ps4InstallMethod.NexHen, res.Method);
+        Assert.Null(res.TaskId);
+        Assert.Equal("http://10.0.0.10:9898/pkg/My%20Game.pkg", res.TargetUrl);
+    }
+
+    [Fact]
+    public async Task NexHenControls_FindPauseResumeRetryCancel_AndControlLog()
+    {
+        const string targetUrl = "http://10.0.0.10:9898/pkg/lib-abc123.pkg";
+        var logs = new ConcurrentQueue<string>();
+        var prevLog = Ps4Installer.ControlLog;
+        Ps4Installer.ControlLog = line => logs.Enqueue(line);
+
+        using var server = new RpiMockServer(req =>
+        {
+            if (req.Method == "GET" && req.Path == "/state")
+            {
+                return (200, "{\"deleteAfter\":true,\"items\":[" +
+                    "{\"id\":2,\"target\":\"HTTP://10.0.0.10:9898/pkg/lib-abc123.pkg \",\"state\":\"done\"}," +
+                    "{\"id\":5,\"target\":\"http://10.0.0.10:9898/pkg/other.pkg\",\"state\":\"installing\"}," +
+                    "{\"id\":7,\"target\":\"http://10.0.0.10:9898/pkg/lib-abc123.pkg\",\"state\":\"installing\"}]}");
+            }
+            if (req.Method == "POST" && req.Path == "/pause?id=7")
+                // Mirror live nexHEN: immediate response still reports pre-transition "installing".
+                return (200, "{\"deleteAfter\":true,\"items\":[{\"id\":7,\"target\":\"" + targetUrl + "\",\"state\":\"installing\"}]}");
+            if (req.Method == "POST" && req.Path == "/resume?id=7")
+                return (200, "{\"deleteAfter\":true,\"items\":[{\"id\":7,\"target\":\"" + targetUrl + "\",\"state\":\"paused\"}]}");
+            if (req.Method == "POST" && req.Path == "/retry?id=7")
+                return (200, "{\"deleteAfter\":true,\"items\":[{\"id\":7,\"target\":\"" + targetUrl + "\",\"state\":\"error\"}]}");
+            if (req.Method == "POST" && req.Path == "/cancel?id=7")
+                return (200, "{\"deleteAfter\":true,\"items\":[]}");
+            return (404, "{\"error\":\"not found\"}");
+        });
+
+        try
+        {
+            long? found = await Ps4Installer.FindNexHenTaskIdAsync("127.0.0.1", targetUrl, port: server.Port);
+            Assert.Equal(7L, found);
+
+            string? state = await Ps4Installer.GetNexHenTaskStateAsync("127.0.0.1", 7, port: server.Port);
+            Assert.Equal("installing", state);
+
+            var pause = await Ps4Installer.PauseNexHenTaskAsync("127.0.0.1", 7, port: server.Port);
+            Assert.True(pause.Ok);
+            Assert.Contains("\"installing\"", pause.Reply);
+
+            var resume = await Ps4Installer.ResumeNexHenTaskAsync("127.0.0.1", 7, port: server.Port);
+            Assert.True(resume.Ok);
+
+            var retry = await Ps4Installer.RetryNexHenTaskAsync("127.0.0.1", 7, port: server.Port);
+            Assert.True(retry.Ok);
+
+            var cancel = await Ps4Installer.CancelNexHenTaskAsync("127.0.0.1", 7, port: server.Port);
+            Assert.True(cancel.Ok);
+
+            var missing = await Ps4Installer.PauseNexHenTaskAsync("127.0.0.1", 999, port: server.Port);
+            Assert.False(missing.Ok);
+
+            foreach (var post in server.Requests.Where(r => r.Method == "POST"))
+                Assert.Empty(post.Body);
+
+            Assert.Contains(logs, l => l.Contains("[rpi-ctrl]") && l.Contains("/pause?id=7"));
+            Assert.Contains(logs, l => l.Contains("[rpi-ctrl]") && l.Contains("/resume?id=7"));
+            Assert.Contains(logs, l => l.Contains("[rpi-ctrl]") && l.Contains("/cancel?id=7"));
+        }
+        finally
+        {
+            Ps4Installer.ControlLog = prevLog;
+        }
+    }
+
+    [Fact]
+    public async Task FlatzControls_PauseAndResumeTask_SendsTaskIdJson()
+    {
+        var logs = new ConcurrentQueue<string>();
+        var prevLog = Ps4Installer.ControlLog;
+        Ps4Installer.ControlLog = line => logs.Enqueue(line);
+
+        using var server = new RpiMockServer(req =>
+        {
+            if (req.Method == "POST" && (req.Path == "/api/pause_task" || req.Path == "/api/resume_task"))
+            {
+                using var doc = JsonDocument.Parse(req.Body);
+                long tid = doc.RootElement.GetProperty("task_id").GetInt64();
+                return tid == 42
+                    ? (200, "{\"status\":\"success\"}")
+                    : (200, "{\"status\":\"fail\",\"error\":\"Unknown task\"}");
+            }
+            return (404, "{\"status\":\"fail\"}");
+        });
+
+        try
+        {
+            var pauseOk = await Ps4Installer.PauseFlatzTaskAsync("127.0.0.1", 42, port: server.Port);
+            Assert.True(pauseOk.Ok);
+
+            var resumeOk = await Ps4Installer.ResumeFlatzTaskAsync("127.0.0.1", 42, port: server.Port);
+            Assert.True(resumeOk.Ok);
+
+            var pauseFail = await Ps4Installer.PauseFlatzTaskAsync("127.0.0.1", 99, port: server.Port);
+            Assert.False(pauseFail.Ok);
+
+            Assert.Contains(logs, l => l.Contains("[rpi-ctrl]") && l.Contains("/api/pause_task"));
+            Assert.Contains(logs, l => l.Contains("[rpi-ctrl]") && l.Contains("/api/resume_task"));
+        }
+        finally
+        {
+            Ps4Installer.ControlLog = prevLog;
+        }
     }
 }

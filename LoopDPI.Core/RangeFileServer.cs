@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -44,6 +45,14 @@ public interface IRangeSource
     Stream OpenAt(long offset);
 }
 
+public enum StreamPauseMode
+{
+    None,
+    Trickle,
+    Hold,
+    ServiceUnavailable,
+}
+
 public sealed class RangeFileServer : IDisposable
 {
     private readonly TcpListener _listener;
@@ -71,6 +80,33 @@ public sealed class RangeFileServer : IDisposable
         private readonly object _intervalLock = new();
         private readonly List<(long Start, long End)> _intervals = new(); // sorted, disjoint, half-open [Start, End)
         private readonly List<InFlightRange> _inFlight = new();
+        private readonly object _reqLock = new();
+        private readonly List<CancellationTokenSource> _activeReqs = new();
+
+        public void AddActiveRequest(CancellationTokenSource cts)
+        {
+            lock (_reqLock)
+                _activeReqs.Add(cts);
+        }
+
+        public void RemoveActiveRequest(CancellationTokenSource cts)
+        {
+            lock (_reqLock)
+                _activeReqs.Remove(cts);
+        }
+
+        public void CancelActiveRequests()
+        {
+            CancellationTokenSource[] snap;
+            lock (_reqLock)
+                snap = _activeReqs.ToArray();
+            foreach (var cts in snap)
+            {
+                try { cts.Cancel(); }
+                catch (ObjectDisposedException) { }
+                catch { }
+            }
+        }
 
         public InFlightRange BeginInFlight(long start)
         {
@@ -262,9 +298,33 @@ public sealed class RangeFileServer : IDisposable
         return MergeNormalizedIntervals(raw, clipMax);
     }
 
+    private sealed class PauseState
+    {
+        public StreamPauseMode Mode { get; }
+        private readonly CancellationTokenSource _wakeCts = new();
+        public CancellationToken WakeToken => _wakeCts.Token;
+
+        public PauseState(StreamPauseMode mode) => Mode = mode;
+
+        public void Wake()
+        {
+            try { _wakeCts.Cancel(); } catch { }
+        }
+    }
+
+    private enum PauseWaitOutcome
+    {
+        IntervalElapsed,
+        Woken,
+        Disconnected,
+        Canceled,
+    }
+
     private long _served;
     private readonly ConcurrentDictionary<string, IdStats> _idStats = new();
     private readonly ConcurrentDictionary<string, byte> _revoked = new();
+    private readonly object _pauseLock = new();
+    private readonly ConcurrentDictionary<string, PauseState> _paused = new();
     private readonly ConcurrentDictionary<string, byte[]> _icons = new();
 
     public int Port { get; }
@@ -376,14 +436,42 @@ public sealed class RangeFileServer : IDisposable
         return totalUncovered <= maxTotalSlack;
     }
     /// <summary>
-    /// Stop serving one id (404 from now on). Does NOT dispose or remove any
-    /// registered IRangeSource so pause/resume keeps live streams intact.
+    /// Stop serving one id (404 from now on, incl. /json/{id}.json), clear any active
+    /// pause wait so trickle/hold sockets exit immediately, and cancel in-flight body loops.
+    /// Does NOT dispose or remove any registered IRangeSource so pause/resume keeps live streams intact.
     /// </summary>
     public void Revoke(string id)
     {
+        if (string.IsNullOrEmpty(id))
+            return;
         _revoked[id] = 0;
         if (_pieces.TryGetValue(id, out var list))
             foreach (var p in list) _revoked[p.PieceId] = 0;
+
+        var keys = new string[1 + Ps4Installer.MaxSplitPieces];
+        keys[0] = id;
+        for (int i = 0; i < Ps4Installer.MaxSplitPieces; i++)
+            keys[1 + i] = PieceId(id, i);
+
+        var toWake = new HashSet<PauseState>();
+        lock (_pauseLock)
+        {
+            foreach (string key in keys)
+            {
+                if (_paused.TryRemove(key, out var st))
+                    toWake.Add(st);
+            }
+        }
+        foreach (var st in toWake)
+            st.Wake();
+
+        foreach (string key in keys)
+        {
+            if (_idStats.TryGetValue(key, out var ist))
+                ist.CancelActiveRequests();
+        }
+
+        LogServer($"revoke id={id}");
     }
     /// <summary>Serve the id again (undo Revoke, e.g. for resume).</summary>
     public void Unrevoke(string id)
@@ -393,6 +481,97 @@ public sealed class RangeFileServer : IDisposable
             foreach (var p in list) _revoked.TryRemove(p.PieceId, out _);
         for (int i = 0; i < Ps4Installer.MaxSplitPieces; i++)
             _revoked.TryRemove(PieceId(id, i), out _);
+    }
+    /// <summary>True when id is currently paused via <see cref="PauseStream"/>.</summary>
+    public bool IsStreamPaused(string id) =>
+        !string.IsNullOrEmpty(id) && _paused.ContainsKey(id);
+
+    private bool TryGetPauseState(string id, out PauseState state) =>
+        _paused.TryGetValue(id, out state!);
+
+    private void LogServer(string message)
+    {
+        try { RequestLog?.Invoke($"{message} [a={ActiveRequests}]"); } catch { }
+    }
+
+    /// <summary>
+    /// Pause serving id (and .p0..p31) using the given HTTP pause mode without
+    /// touching <c>_revoked</c>. Calling with <see cref="StreamPauseMode.None"/>
+    /// resumes the stream.
+    /// </summary>
+    public void PauseStream(string id, StreamPauseMode mode)
+    {
+        if (string.IsNullOrEmpty(id))
+            return;
+        if (mode == StreamPauseMode.None)
+        {
+            ResumeStream(id);
+            return;
+        }
+
+        var keys = new string[1 + Ps4Installer.MaxSplitPieces];
+        keys[0] = id;
+        for (int i = 0; i < Ps4Installer.MaxSplitPieces; i++)
+            keys[1 + i] = PieceId(id, i);
+
+        var toWake = new HashSet<PauseState>();
+        lock (_pauseLock)
+        {
+            PauseState targetState = _paused.TryGetValue(id, out var existing) && existing.Mode == mode
+                ? existing
+                : new PauseState(mode);
+            foreach (string key in keys)
+            {
+                if (_paused.TryGetValue(key, out var prev) && !ReferenceEquals(prev, targetState))
+                    toWake.Add(prev);
+                _paused[key] = targetState;
+            }
+        }
+
+        foreach (var old in toWake)
+            old.Wake();
+
+        if (mode == StreamPauseMode.ServiceUnavailable)
+        {
+            foreach (string key in keys)
+                if (_idStats.TryGetValue(key, out var st))
+                    st.CancelActiveRequests();
+        }
+
+        LogServer($"pause id={id} mode={mode}");
+    }
+
+    /// <summary>Resume id (and .p0..p31) and wake all waiting handlers immediately.</summary>
+    public void ResumeStream(string id)
+    {
+        if (string.IsNullOrEmpty(id))
+            return;
+
+        var toWake = new HashSet<PauseState>();
+        StreamPauseMode prevMode = StreamPauseMode.None;
+        lock (_pauseLock)
+        {
+            if (_paused.TryRemove(id, out var parentState))
+            {
+                prevMode = parentState.Mode;
+                toWake.Add(parentState);
+            }
+            for (int i = 0; i < Ps4Installer.MaxSplitPieces; i++)
+            {
+                if (_paused.TryRemove(PieceId(id, i), out var pieceState))
+                {
+                    if (prevMode == StreamPauseMode.None)
+                        prevMode = pieceState.Mode;
+                    toWake.Add(pieceState);
+                }
+            }
+        }
+
+        foreach (var old in toWake)
+            old.Wake();
+
+        if (toWake.Count > 0)
+            LogServer($"resume id={id} from={prevMode}");
     }
     /// <summary>Zero the per-file served counters (fresh push of the same id).</summary>
     public void ResetServed(string id) => ResetServed(id, preserveCoverage: false);
@@ -437,6 +616,8 @@ public sealed class RangeFileServer : IDisposable
     public int CopyBufferSize { get; set; } = 256 * 1024;
     /// <summary>Per-write stall timeout for console socket sends.</summary>
     public TimeSpan WriteTimeout { get; set; } = TimeSpan.FromSeconds(60);
+    /// <summary>Interval between 1-byte writes while paused in Trickle mode.</summary>
+    public TimeSpan PauseTrickleInterval { get; set; } = TimeSpan.FromSeconds(5);
     /// <summary>TCP send buffer size (used for socket tuning and short-body coverage trim).</summary>
     public int SendBufferSize { get; set; } = 4 * 1024 * 1024;
     public event Action<long, long>? Progress;
@@ -891,7 +1072,7 @@ public sealed class RangeFileServer : IDisposable
                 noQuery.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
             {
                 string mid = Uri.UnescapeDataString(noQuery["/json/".Length..^".json".Length]);
-                if (_manifests.TryGetValue(mid, out var mjson) && mjson.Length > 0)
+                if (!_revoked.ContainsKey(mid) && _manifests.TryGetValue(mid, out var mjson) && mjson.Length > 0)
                 {
                     Log("manifest 200");
                     await WriteRaw(ns, $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {mjson.Length}\r\n" + connOut + "", ct);
@@ -945,6 +1126,13 @@ public sealed class RangeFileServer : IDisposable
             {
                 Log("pkg 404");
                 await WriteRaw(ns, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n" + connOut + "not found", ct);
+                return;
+            }
+
+            if (TryGetPauseState(id, out var initialPause) && initialPause.Mode == StreamPauseMode.ServiceUnavailable)
+            {
+                Log("pkg 503 pause retry-after=5");
+                await WriteRaw(ns, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", ct);
                 return;
             }
 
@@ -1043,68 +1231,175 @@ public sealed class RangeFileServer : IDisposable
             bool bodyComplete = false;
             try
             {
-                Stream fs;
+                using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                idStats.AddActiveRequest(reqCts);
                 try
                 {
-                    fs = src != null ? src.OpenAt(start) : OpenFileAt(path!, start);
-                }
-                catch (StreamingBackpressureException ex)
-                {
-                    Log($"pkg 503@{start} retry-after={ex.RetryAfterSeconds} {ex.Message}");
-                    await WriteRaw(ns, $"HTTP/1.1 503 Service Unavailable\r\nRetry-After: {ex.RetryAfterSeconds}\r\nContent-Length: 19\r\nConnection: close\r\n\r\nservice unavailable", ct);
-                    return;
-                }
-                catch (FileNotFoundException)
-                {
-                    Log("pkg 404 (open)");
-                    await WriteRaw(ns, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n" + connOut + "not found", ct);
-                    return;
-                }
-                catch (OperationCanceledException)
-                {
-                    return;
-                }
-                catch (Exception ex)
-                {
-                    Log($"pkg OPEN-ERR@{start} {ex.GetType().Name}: {ex.Message}");
-                    await WriteRaw(ns, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 19\r\nConnection: close\r\n\r\nservice unavailable", ct);
-                    return;
-                }
-
-                // Fire FileRequested only after OpenAt succeeds so rejected 503 probes don't spam UI events.
-                FileRequested?.Invoke(id);
-                inFlight = idStats.BeginInFlight(start);
-
-                using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                TimeSpan writeTimeout = WriteTimeout > TimeSpan.Zero ? WriteTimeout : TimeSpan.FromSeconds(60);
-                using (fs)
-                {
-                    Log(partial ? $"pkg 206 {start}-{end}/{size}" : $"pkg 200 {size}");
-                    if (!await WriteRawWithTimeout(ns, h.ToString(), reqCts, writeTimeout))
-                        return;
-
-                    int bs = Math.Clamp(CopyBufferSize, 64 * 1024, 4 * 1024 * 1024);
-                    var buf = new byte[bs];
-                    while (length > 0 && !reqCts.IsCancellationRequested)
+                    if (_revoked.ContainsKey(id))
                     {
-                        int want = (int)Math.Min(buf.Length, length);
-                        int got = await ReadWithDisconnectWatchAsync(fs, buf.AsMemory(0, want), cl.Client, reqCts);
-                        if (got == 0)
-                        {
-                            Log($"pkg EOF@{curOffset}");
-                            break;
-                        }
-                        await WriteWithTimeoutAsync(ns, buf.AsMemory(0, got), reqCts, writeTimeout);
-                        idStats.RecordWritten(inFlight, curOffset, got);
-                        curOffset += got;
-                        length -= got;
-                        Progress?.Invoke(Interlocked.Add(ref _served, got), size);
+                        Log("pkg 404 (revoked)");
+                        await WriteRaw(ns, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found", ct);
+                        return;
                     }
-                    bodyComplete = length == 0;
-                    Log($"pkg sent@{start} bytes={end - start + 1 - length}");
-                    if (length > 0)
-                        Log($"pkg short@{start} left={length}");
+                    if (TryGetPauseState(id, out var postRegPause) && postRegPause.Mode == StreamPauseMode.ServiceUnavailable)
+                    {
+                        Log("pkg 503 pause retry-after=5");
+                        await WriteRaw(ns, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", ct);
+                        return;
+                    }
+
+                    Stream fs;
+                    try
+                    {
+                        fs = src != null ? src.OpenAt(start) : OpenFileAt(path!, start);
+                    }
+                    catch (StreamingBackpressureException ex)
+                    {
+                        Log($"pkg 503@{start} retry-after={ex.RetryAfterSeconds} {ex.Message}");
+                        await WriteRaw(ns, $"HTTP/1.1 503 Service Unavailable\r\nRetry-After: {ex.RetryAfterSeconds}\r\nContent-Length: 19\r\nConnection: close\r\n\r\nservice unavailable", ct);
+                        return;
+                    }
+                    catch (FileNotFoundException)
+                    {
+                        Log("pkg 404 (open)");
+                        await WriteRaw(ns, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n" + connOut + "not found", ct);
+                        return;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"pkg OPEN-ERR@{start} {ex.GetType().Name}: {ex.Message}");
+                        await WriteRaw(ns, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 19\r\nConnection: close\r\n\r\nservice unavailable", ct);
+                        return;
+                    }
+
+                    // Fire FileRequested only after OpenAt succeeds so rejected 503 probes don't spam UI events.
+                    FileRequested?.Invoke(id);
+                    inFlight = idStats.BeginInFlight(start);
+
+                    TimeSpan writeTimeout = WriteTimeout > TimeSpan.Zero ? WriteTimeout : TimeSpan.FromSeconds(60);
+                    TimeSpan trickleInterval = PauseTrickleInterval > TimeSpan.Zero ? PauseTrickleInterval : TimeSpan.FromSeconds(5);
+                    bool wasInPauseWait = false;
+                    StreamPauseMode lastWaitMode = StreamPauseMode.None;
+                    using (fs)
+                    {
+                        Log(partial ? $"pkg 206 {start}-{end}/{size}" : $"pkg 200 {size}");
+                        if (!await WriteRawWithTimeout(ns, h.ToString(), reqCts, writeTimeout))
+                            return;
+
+                        int bs = Math.Clamp(CopyBufferSize, 64 * 1024, 4 * 1024 * 1024);
+                        var buf = new byte[bs];
+                        while (length > 0 && !reqCts.IsCancellationRequested)
+                        {
+                            if (_revoked.ContainsKey(id))
+                            {
+                                Log($"pkg revoke-abort@{curOffset}");
+                                break;
+                            }
+                            if (TryGetPauseState(id, out var pauseState))
+                            {
+                                if (pauseState.Mode == StreamPauseMode.ServiceUnavailable)
+                                {
+                                    Log($"pkg pause-abort@{curOffset} mode=ServiceUnavailable");
+                                    break;
+                                }
+                                if (pauseState.Mode == StreamPauseMode.Hold)
+                                {
+                                    if (!wasInPauseWait || lastWaitMode != StreamPauseMode.Hold)
+                                    {
+                                        Log($"pkg pause-wait@{curOffset} mode=Hold");
+                                        wasInPauseWait = true;
+                                        lastWaitMode = StreamPauseMode.Hold;
+                                    }
+                                    var outcome = await WaitWhilePausedAsync(pauseState.WakeToken, cl.Client, reqCts.Token, Timeout.InfiniteTimeSpan);
+                                    if (outcome == PauseWaitOutcome.Disconnected)
+                                    {
+                                        Log($"pkg pause-disconnect@{curOffset} mode=Hold");
+                                        break;
+                                    }
+                                    if (outcome == PauseWaitOutcome.Canceled || reqCts.IsCancellationRequested)
+                                        break;
+                                    continue;
+                                }
+                                if (pauseState.Mode == StreamPauseMode.Trickle)
+                                {
+                                    if (!wasInPauseWait || lastWaitMode != StreamPauseMode.Trickle)
+                                    {
+                                        Log($"pkg pause-wait@{curOffset} mode=Trickle");
+                                        wasInPauseWait = true;
+                                        lastWaitMode = StreamPauseMode.Trickle;
+                                        try { cl.NoDelay = true; } catch { }
+                                    }
+                                    var outcome = await WaitWhilePausedAsync(pauseState.WakeToken, cl.Client, reqCts.Token, trickleInterval);
+                                    if (outcome == PauseWaitOutcome.Disconnected)
+                                    {
+                                        Log($"pkg pause-disconnect@{curOffset} mode=Trickle");
+                                        break;
+                                    }
+                                    if (outcome == PauseWaitOutcome.Canceled || reqCts.IsCancellationRequested)
+                                        break;
+                                    if (outcome == PauseWaitOutcome.Woken)
+                                        continue;
+
+                                    int tgot = await ReadWithDisconnectWatchAsync(fs, buf.AsMemory(0, 1), cl.Client, reqCts);
+                                    if (tgot == 0)
+                                    {
+                                        Log($"pkg EOF@{curOffset}");
+                                        break;
+                                    }
+                                    await WriteWithTimeoutAsync(ns, buf.AsMemory(0, tgot), reqCts, writeTimeout);
+                                    await ns.FlushAsync(reqCts.Token).ConfigureAwait(false);
+                                    idStats.RecordWritten(inFlight, curOffset, tgot);
+                                    curOffset += tgot;
+                                    length -= tgot;
+                                    Progress?.Invoke(Interlocked.Add(ref _served, tgot), size);
+                                    continue;
+                                }
+                            }
+                            else if (wasInPauseWait)
+                            {
+                                Log($"pkg pause-wake@{curOffset} mode={lastWaitMode}");
+                                wasInPauseWait = false;
+                                lastWaitMode = StreamPauseMode.None;
+                                try { cl.NoDelay = false; } catch { }
+                            }
+
+                            int want = (int)Math.Min(buf.Length, length);
+                            int got = await ReadWithDisconnectWatchAsync(fs, buf.AsMemory(0, want), cl.Client, reqCts);
+                            if (got == 0)
+                            {
+                                Log($"pkg EOF@{curOffset}");
+                                break;
+                            }
+                            await WriteWithTimeoutAsync(ns, buf.AsMemory(0, got), reqCts, writeTimeout);
+                            idStats.RecordWritten(inFlight, curOffset, got);
+                            curOffset += got;
+                            length -= got;
+                            Progress?.Invoke(Interlocked.Add(ref _served, got), size);
+                        }
+                        bodyComplete = length == 0;
+                        Log($"pkg sent@{start} bytes={end - start + 1 - length}");
+                        if (length > 0)
+                            Log($"pkg short@{start} left={length}");
+                    }
                 }
+                finally
+                {
+                    idStats.RemoveActiveRequest(reqCts);
+                }
+            }
+            catch (OperationCanceledException) when (_revoked.ContainsKey(id))
+            {
+                bodyComplete = false;
+                Log($"pkg revoke-abort@{curOffset}");
+            }
+            catch (OperationCanceledException) when (TryGetPauseState(id, out var abortPause) && abortPause.Mode == StreamPauseMode.ServiceUnavailable)
+            {
+                bodyComplete = false;
+                Log($"pkg pause-abort@{curOffset} mode=ServiceUnavailable");
             }
             catch (Exception ex)
             {
@@ -1147,6 +1442,50 @@ public sealed class RangeFileServer : IDisposable
             else sb.Append(c);
         }
         return sb.ToString();
+    }
+
+    private static async Task<PauseWaitOutcome> WaitWhilePausedAsync(
+        CancellationToken wakeToken,
+        Socket socket,
+        CancellationToken reqToken,
+        TimeSpan duration)
+    {
+        const int DisconnectPollMs = 100;
+        bool infinite = duration == Timeout.InfiniteTimeSpan;
+        long startTicks = Stopwatch.GetTimestamp();
+        double totalMs = infinite ? double.PositiveInfinity : duration.TotalMilliseconds;
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(reqToken, wakeToken);
+        while (true)
+        {
+            if (reqToken.IsCancellationRequested)
+                return PauseWaitOutcome.Canceled;
+            if (wakeToken.IsCancellationRequested)
+                return PauseWaitOutcome.Woken;
+            if (IsSocketDisconnected(socket))
+                return PauseWaitOutcome.Disconnected;
+
+            int stepMs = DisconnectPollMs;
+            if (!infinite)
+            {
+                double elapsedMs = (Stopwatch.GetTimestamp() - startTicks) * 1000.0 / Stopwatch.Frequency;
+                double remainingMs = totalMs - elapsedMs;
+                if (remainingMs <= 0)
+                    return PauseWaitOutcome.IntervalElapsed;
+                stepMs = Math.Clamp((int)Math.Ceiling(remainingMs), 1, DisconnectPollMs);
+            }
+
+            try
+            {
+                await Task.Delay(stepMs, linked.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                if (reqToken.IsCancellationRequested)
+                    return PauseWaitOutcome.Canceled;
+                return PauseWaitOutcome.Woken;
+            }
+        }
     }
 
     private static bool IsSocketDisconnected(Socket sock)
@@ -1249,5 +1588,7 @@ public sealed class RangeFileServer : IDisposable
     {
         _cts?.Cancel();
         _listener.Stop();
+        foreach (var state in _paused.Values)
+            state.Wake();
     }
 }

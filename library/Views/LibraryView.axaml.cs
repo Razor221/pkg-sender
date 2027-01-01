@@ -55,6 +55,8 @@ public partial class LibraryView : UserControl
         public string Id { get; }
         public CancellationTokenSource Cts { get; }
         public bool Cancelled;
+        public bool PauseRequested;
+        public bool PushSent;
 
         public InFlightPush(string id, CancellationTokenSource cts)
         {
@@ -63,7 +65,56 @@ public partial class LibraryView : UserControl
         }
     }
 
+    private sealed class Ps4SessionInfo
+    {
+        public Ps4InstallMethod Method;
+        public long? RemoteTaskId;
+        public string? TargetUrl;
+        public bool UsedTrickleFallback;
+        public bool HasResumed;
+        public int PauseOpGen;
+        public Task ControlChain = Task.CompletedTask;
+    }
+
     private readonly Dictionary<QueueItem, InFlightPush> _inFlightPushes = new();
+    private readonly Dictionary<QueueItem, Ps4SessionInfo> _ps4Sessions = new();
+    private readonly HashSet<QueueItem> _ps4CoverageRows = new();
+    private readonly HashSet<string> _pausedOrRevokedIds = new(StringComparer.OrdinalIgnoreCase);
+    private bool _etaHasBaseline;
+
+    private StreamingArchiveRangeSource? GetActiveStreamingSource(string id)
+    {
+        lock (_runLock)
+            return _activeArchiveLeases.TryGetValue(id, out var lease) ? lease.StreamingSource : null;
+    }
+
+    private bool IsIdPausedOrRevoked(string id)
+    {
+        lock (_runLock)
+        {
+            if (_pausedOrRevokedIds.Contains(id))
+                return true;
+            foreach (var kv in _activeIds)
+                if (kv.Key.IsPaused && string.Equals(kv.Value, id, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            return false;
+        }
+    }
+
+    private void ClearPausedOrRevokedIfUnusedLocked(string id)
+    {
+        foreach (var kv in _activeIds)
+            if (kv.Key.IsPaused && string.Equals(kv.Value, id, StringComparison.OrdinalIgnoreCase))
+                return;
+        foreach (var q in _m.Queue)
+        {
+            if (q.IsPaused && q.CanResume && q.Game != null &&
+                _pathIds.TryGetValue(q.Game.Path, out var qid) &&
+                string.Equals(qid, id, StringComparison.OrdinalIgnoreCase))
+                return;
+        }
+        _pausedOrRevokedIds.Remove(id);
+    }
 
     private bool IsIdInFlightLocked(string id)
     {
@@ -232,7 +283,7 @@ public partial class LibraryView : UserControl
         }
         foreach (var id in pending)
         {
-            if (_server != null && _server.ActiveRequestsFor(id) > 0)
+            if (_server != null && (_server.ActiveRequestsFor(id) > 0 || _server.IsStreamPaused(id)))
                 continue;
             ReleaseArchiveLease(id, force: false, onlyIfPending: true);
         }
@@ -286,7 +337,7 @@ public partial class LibraryView : UserControl
                 if (_activeIds.Values.Contains(id) || IsIdInFlightLocked(id))
                     continue;
             }
-            if (_server != null && _server.ActiveRequestsFor(id) > 0)
+            if (_server != null && (_server.ActiveRequestsFor(id) > 0 || _server.IsStreamPaused(id)))
                 continue;
             var lease = src.DetachIfIdle(now);
             if (lease != null)
@@ -336,6 +387,10 @@ public partial class LibraryView : UserControl
             _retiredCacheManagers.Clear();
             _resumePreserveCoverage.Clear();
             _solidArchiveRows.Clear();
+            _ps4Sessions.Clear();
+            _ps4CoverageRows.Clear();
+            _pausedOrRevokedIds.Clear();
+            _etaHasBaseline = false;
         }
 
         _passwords.Clear();
@@ -612,7 +667,7 @@ public partial class LibraryView : UserControl
         this.FindControl<Button>("BtnClearDone").Click += (_, _) =>
         {
             // Finished rows go; stuck rows (sending/queued with no live
-            // transfer behind them) go too. Active downloads are untouched.
+            // transfer behind them) go too. Active and paused resumable rows are untouched.
             lock (_runLock)
             {
                 for (int i = _m.Queue.Count - 1; i >= 0; i--)
@@ -620,10 +675,20 @@ public partial class LibraryView : UserControl
                     var qi = _m.Queue[i];
                     if (qi.State == "sent" || qi.State == "failed")
                     {
+                        _ps4Sessions.Remove(qi);
+                        _ps4CoverageRows.Remove(qi);
                         _m.Queue.RemoveAt(i);
+                        if (qi.Game != null && _pathIds.TryGetValue(qi.Game.Path, out var removedId))
+                            ClearPausedOrRevokedIfUnusedLocked(removedId);
+                    }
+                    else if (qi.State == "copying" || (qi.IsPaused && qi.CanResume))
+                    {
+                        continue;
                     }
                     else if (!_activeIds.ContainsKey(qi) && !_runQueue.Contains(qi) && !_inFlightPushes.ContainsKey(qi) && !_consoleRowIds.ContainsKey(qi))
                     {
+                        _ps4Sessions.Remove(qi);
+                        _ps4CoverageRows.Remove(qi);
                         _m.Queue.RemoveAt(i); // orphaned row, no worker owns it
                     }
                 }
@@ -1330,11 +1395,17 @@ public partial class LibraryView : UserControl
             if (_inFlightPushes.TryGetValue(row, out var inflight))
             {
                 inflight.Cancelled = true;
+                inflight.PauseRequested = false;
                 _resumePreserveCoverage.Remove(row);
                 _solidArchiveRows.Remove(row);
+                _ps4Sessions.Remove(row);
+                _ps4CoverageRows.Remove(row);
                 inFlightCts = inflight.Cts;
                 if (!_activeIds.Values.Contains(inflight.Id))
+                {
                     revokeInFlightId = inflight.Id;
+                    _pausedOrRevokedIds.Add(inflight.Id);
+                }
             }
         }
         if (inFlightCts != null)
@@ -1387,11 +1458,14 @@ public partial class LibraryView : UserControl
             return;
         }
         string? revokeId = null;
+        Ps4SessionInfo? cancelSession = null;
         bool wasPending;
         lock (_runLock)
         {
             _resumePreserveCoverage.Remove(row);
             _solidArchiveRows.Remove(row);
+            _ps4Sessions.Remove(row, out cancelSession);
+            _ps4CoverageRows.Remove(row);
             wasPending = _runQueue.Remove(row);
             if (wasPending)
             {
@@ -1406,6 +1480,8 @@ public partial class LibraryView : UserControl
                 _activeSince.Remove(row);
                 _speedSamples.Remove(row);
                 _stallSince.Remove(row);
+                _pausedOrRevokedIds.Add(id);
+                _etaHasBaseline = false;
             }
         }
         if (wasPending)
@@ -1413,6 +1489,11 @@ public partial class LibraryView : UserControl
             Post(() =>
             {
                 _m.Queue.Remove(row);
+                if (row.Game != null && _pathIds.TryGetValue(row.Game.Path, out var rid))
+                {
+                    lock (_runLock)
+                        ClearPausedOrRevokedIfUnusedLocked(rid);
+                }
                 UpdateQueueLabel();
                 _m.Status = "Removed from queue.";
             });
@@ -1420,14 +1501,42 @@ public partial class LibraryView : UserControl
         }
         if (revokeId != null)
         {
+            if (cancelSession?.Method == Ps4InstallMethod.NexHen)
+            {
+                long? knownTaskId;
+                string? targetUrl;
+                lock (_runLock)
+                {
+                    knownTaskId = cancelSession.RemoteTaskId;
+                    targetUrl = cancelSession.TargetUrl;
+                }
+                string psIp = _m.PsIp;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        long? tid = knownTaskId;
+                        if (!tid.HasValue && !string.IsNullOrEmpty(targetUrl))
+                            tid = await Ps4Installer.FindNexHenTaskIdAsync(psIp, targetUrl);
+                        if (tid.HasValue)
+                            await Ps4Installer.CancelNexHenTaskAsync(psIp, tid.Value);
+                    }
+                    catch { }
+                });
+            }
             _server?.Revoke(revokeId);
             ReleaseArchiveLease(revokeId, force: true);
         }
         else if (row.Game != null && _pathIds.TryGetValue(row.Game.Path, out var existingId))
         {
+            if (_server?.IsStreamPaused(existingId) == true)
+                _server.Revoke(existingId);
             bool idInFlight;
             lock (_runLock)
+            {
                 idInFlight = IsIdInFlightLocked(existingId);
+                ClearPausedOrRevokedIfUnusedLocked(existingId);
+            }
             if (!idInFlight)
                 ReleaseArchiveLease(existingId, force: true);
         }
@@ -1435,6 +1544,7 @@ public partial class LibraryView : UserControl
         {
             if (revokeId != null)
             {
+                row.IsPaused = false;
                 row.State = "failed";
                 row.Message = "cancelled";
                 row.CanResume = true;
@@ -1455,6 +1565,224 @@ public partial class LibraryView : UserControl
     /// and wakes the worker if it went idle.
     /// Called on UI thread.
     /// </summary>
+    private bool IsPs4Target(QueueItem row) =>
+        row.Game != null && (row.Game.IsPs4
+            || row.Game.Platform.StartsWith("PS4", StringComparison.OrdinalIgnoreCase)
+            || _m.SequentialMode);
+
+    private void ResolveNexHenTaskIdAsync(QueueItem row, Ps4SessionInfo session)
+    {
+        string psIp = _m.PsIp;
+        string? targetUrl;
+        lock (_runLock)
+            targetUrl = session.TargetUrl;
+        if (string.IsNullOrEmpty(targetUrl))
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            long? tid = await Ps4Installer.FindNexHenTaskIdAsync(psIp, targetUrl);
+            if (!tid.HasValue)
+            {
+                await Task.Delay(500);
+                lock (_runLock)
+                {
+                    if (!_activeIds.ContainsKey(row))
+                        return;
+                }
+                tid = await Ps4Installer.FindNexHenTaskIdAsync(psIp, targetUrl);
+            }
+            if (tid.HasValue)
+            {
+                lock (_runLock)
+                {
+                    if (_ps4Sessions.TryGetValue(row, out var cur) && ReferenceEquals(cur, session))
+                        cur.RemoteTaskId = tid.Value;
+                }
+            }
+        });
+    }
+
+    private void PausePs4ActiveRow(QueueItem row, string id, Ps4SessionInfo session)
+    {
+        int gen;
+        long? taskId;
+        string? targetUrl;
+        Ps4InstallMethod method;
+        string psIp = _m.PsIp;
+        lock (_runLock)
+        {
+            gen = session.PauseOpGen;
+            taskId = session.RemoteTaskId;
+            targetUrl = session.TargetUrl;
+            method = session.Method;
+        }
+
+        if (method == Ps4InstallMethod.GoldHen)
+        {
+            _server?.PauseStream(id, StreamPauseMode.Trickle);
+            GetActiveStreamingSource(id)?.PauseReadAhead();
+            Post(() =>
+            {
+                if (row.IsPaused)
+                {
+                    row.Message = "paused";
+                    row.Speed = "";
+                }
+            });
+            return;
+        }
+
+        Post(() =>
+        {
+            if (row.IsPaused)
+            {
+                row.Message = "pausing (PS4)…";
+                row.Speed = "";
+            }
+        });
+
+        lock (_runLock)
+        {
+            Task prev = session.ControlChain;
+            session.ControlChain = Task.Run(async () =>
+            {
+                try { await prev.ConfigureAwait(false); } catch { }
+                lock (_runLock)
+                {
+                    if (session.PauseOpGen != gen || !row.IsPaused || !_activeIds.ContainsKey(row))
+                        return;
+                    taskId = session.RemoteTaskId;
+                    targetUrl = session.TargetUrl;
+                }
+
+                bool ok = false;
+                if (method == Ps4InstallMethod.NexHen)
+                {
+                    if (!taskId.HasValue && !string.IsNullOrEmpty(targetUrl))
+                    {
+                        taskId = await Ps4Installer.FindNexHenTaskIdAsync(psIp, targetUrl);
+                        if (taskId.HasValue)
+                        {
+                            lock (_runLock)
+                                session.RemoteTaskId = taskId.Value;
+                        }
+                    }
+                    lock (_runLock)
+                    {
+                        if (session.PauseOpGen != gen || !row.IsPaused || !_activeIds.ContainsKey(row))
+                            return;
+                    }
+                    if (taskId.HasValue)
+                        (ok, _) = await Ps4Installer.PauseNexHenTaskAsync(psIp, taskId.Value);
+                }
+                else if (method == Ps4InstallMethod.FlatzRpi)
+                {
+                    if (taskId.HasValue)
+                        (ok, _) = await Ps4Installer.PauseFlatzTaskAsync(psIp, taskId.Value);
+                }
+
+                bool stale;
+                lock (_runLock)
+                {
+                    stale = session.PauseOpGen != gen || !row.IsPaused || !_activeIds.ContainsKey(row);
+                    if (!stale)
+                        session.UsedTrickleFallback = !ok;
+                }
+                if (stale)
+                    return;
+
+                if (!ok)
+                    _server?.PauseStream(id, StreamPauseMode.Trickle);
+                GetActiveStreamingSource(id)?.PauseReadAhead();
+
+                string msg = ok ? "paused (PS4)" : "paused (trickle fallback)";
+                Post(() =>
+                {
+                    lock (_runLock)
+                    {
+                        if (session.PauseOpGen != gen || !row.IsPaused)
+                            return;
+                    }
+                    row.Message = msg;
+                    row.Speed = "";
+                });
+            });
+        }
+    }
+
+    private void ResumePs4ActiveRow(QueueItem row, string id, Ps4SessionInfo session, int gen, bool usedTrickle)
+    {
+        Ps4InstallMethod method;
+        string psIp = _m.PsIp;
+        lock (_runLock)
+            method = session.Method;
+
+        if (method == Ps4InstallMethod.GoldHen || usedTrickle)
+            return;
+
+        lock (_runLock)
+        {
+            Task prev = session.ControlChain;
+            session.ControlChain = Task.Run(async () =>
+            {
+                try { await prev.ConfigureAwait(false); } catch { }
+                long? taskId;
+                string? targetUrl;
+                lock (_runLock)
+                {
+                    if (session.PauseOpGen != gen || row.IsPaused || !_activeIds.ContainsKey(row))
+                        return;
+                    taskId = session.RemoteTaskId;
+                    targetUrl = session.TargetUrl;
+                }
+
+                if (method == Ps4InstallMethod.NexHen)
+                {
+                    if (!taskId.HasValue && !string.IsNullOrEmpty(targetUrl))
+                    {
+                        taskId = await Ps4Installer.FindNexHenTaskIdAsync(psIp, targetUrl);
+                        if (taskId.HasValue)
+                        {
+                            lock (_runLock)
+                                session.RemoteTaskId = taskId.Value;
+                        }
+                    }
+                    lock (_runLock)
+                    {
+                        if (session.PauseOpGen != gen || row.IsPaused || !_activeIds.ContainsKey(row))
+                            return;
+                    }
+                    if (!taskId.HasValue)
+                        return;
+
+                    string? st = await Ps4Installer.GetNexHenTaskStateAsync(psIp, taskId.Value);
+                    bool needRetry = st != null &&
+                        (st.Contains("error", StringComparison.OrdinalIgnoreCase) ||
+                         st.Contains("fail", StringComparison.OrdinalIgnoreCase));
+                    if (needRetry)
+                    {
+                        await Ps4Installer.RetryNexHenTaskAsync(psIp, taskId.Value);
+                    }
+                    else
+                    {
+                        var (ok, reply) = await Ps4Installer.ResumeNexHenTaskAsync(psIp, taskId.Value);
+                        if (!ok ||
+                            reply.Contains("\"error\"", StringComparison.OrdinalIgnoreCase) ||
+                            reply.Contains("\"failed\"", StringComparison.OrdinalIgnoreCase))
+                        {
+                            await Ps4Installer.RetryNexHenTaskAsync(psIp, taskId.Value);
+                        }
+                    }
+                }
+                else if (method == Ps4InstallMethod.FlatzRpi && taskId.HasValue)
+                {
+                    await Ps4Installer.ResumeFlatzTaskAsync(psIp, taskId.Value);
+                }
+            });
+        }
+    }
+
     private void TogglePause(QueueItem row)
     {
         // Copy rows pause the receiver's pull worker, not the install queue.
@@ -1464,49 +1792,133 @@ public partial class LibraryView : UserControl
             return;
         }
         bool startWorker = false;
+        bool callResumeRow = false;
+        (string Id, Ps4SessionInfo Session)? pausePs4 = null;
+        CancellationTokenSource? cancelPrepCts = null;
         lock (_runLock)
         {
-            if (!row.IsPaused)
+            if (_inFlightPushes.TryGetValue(row, out var inflight))
+            {
+                if (!row.IsPaused)
+                {
+                    if (!Volatile.Read(ref inflight.PushSent))
+                    {
+                        inflight.PauseRequested = true;
+                        row.IsPaused = true;
+                        if (!_runQueue.Contains(row))
+                            _runQueue.Insert(0, row);
+                        cancelPrepCts = inflight.Cts;
+                        Post(() =>
+                        {
+                            row.State = "queued";
+                            row.Speed = "";
+                            row.Message = "paused";
+                        });
+                    }
+                    else if (IsPs4Target(row))
+                    {
+                        inflight.PauseRequested = true;
+                        row.IsPaused = true;
+                        Post(() =>
+                        {
+                            row.Message = "pausing…";
+                            row.Speed = "";
+                        });
+                    }
+                }
+                else
+                {
+                    inflight.PauseRequested = false;
+                    row.IsPaused = false;
+                    if (!Volatile.Read(ref inflight.PushSent) && !_running)
+                    {
+                        _running = true;
+                        startWorker = true;
+                    }
+                    Post(() => row.Message = Volatile.Read(ref inflight.PushSent) ? "pushing…" : "waiting…");
+                }
+            }
+            else if (!row.IsPaused)
             {
                 row.IsPaused = true;
                 if (_activeIds.TryGetValue(row, out var id))
                 {
-                    _server?.Revoke(id);
-                    _activeIds.Remove(row);
-                    _activeIdle.Remove(row);
-                    _activeSince.Remove(row);
-                    _speedSamples.Remove(row);
-                _stallSince.Remove(row);
-                    row.CanResume = true;
-                }
-                Post(() => row.Message = "paused");
-            }
-            else
-            {
-                row.IsPaused = false;
-                if (_runQueue.Contains(row))
-                {
-                    Post(() => row.Message = "waiting…");
-                }
-                else if (row.CanResume && row.Game != null &&
-                         _pathIds.ContainsKey(row.Game.Path))
-                {
-                    // Was mid-transfer when paused: resume it (same URL).
-                    ResumeRow(row); // re-entrant lock, restarts worker if needed
+                    if (_ps4Sessions.TryGetValue(row, out var ps4Session) || IsPs4Target(row))
+                    {
+                        ps4Session ??= _ps4Sessions[row] = new Ps4SessionInfo
+                        {
+                            Method = Ps4InstallMethod.GoldHen,
+                        };
+                        ps4Session.PauseOpGen++;
+                        _activeIdle[row] = 0;
+                        _speedSamples.Remove(row);
+                        _stallSince.Remove(row);
+                        _pausedOrRevokedIds.Add(id);
+                        _etaHasBaseline = false;
+                        row.CanResume = true;
+                        pausePs4 = (id, ps4Session);
+                    }
+                    else
+                    {
+                        _server?.Revoke(id);
+                        _activeIds.Remove(row);
+                        _activeIdle.Remove(row);
+                        _activeSince.Remove(row);
+                        _speedSamples.Remove(row);
+                        _stallSince.Remove(row);
+                        _pausedOrRevokedIds.Add(id);
+                        _etaHasBaseline = false;
+                        row.CanResume = true;
+                        Post(() => row.Message = "paused");
+                    }
                 }
                 else
                 {
-                    Post(() => row.Message = "waiting…");
+                    Post(() => row.Message = "paused");
                 }
-                if (!_running)
+            }
+            else
+            {
+                if (_activeIds.ContainsKey(row) && (_ps4Sessions.ContainsKey(row) || IsPs4Target(row)))
                 {
-                    _running = true;
-                    startWorker = true;
+                    callResumeRow = true;
+                }
+                else
+                {
+                    row.IsPaused = false;
+                    if (_runQueue.Contains(row))
+                    {
+                        Post(() => row.Message = "waiting…");
+                    }
+                    else if (row.CanResume && row.Game != null &&
+                             _pathIds.ContainsKey(row.Game.Path))
+                    {
+                        // Was mid-transfer when paused: resume it (same URL).
+                        ResumeRow(row); // re-entrant lock, restarts worker if needed
+                    }
+                    else
+                    {
+                        Post(() => row.Message = "waiting…");
+                    }
+                    if (!_running)
+                    {
+                        _running = true;
+                        startWorker = true;
+                    }
                 }
             }
         }
+        if (cancelPrepCts != null)
+        {
+            try { cancelPrepCts.Cancel(); } catch { }
+        }
+        if (pausePs4.HasValue)
+            PausePs4ActiveRow(row, pausePs4.Value.Id, pausePs4.Value.Session);
+        if (callResumeRow)
+            ResumeRow(row);
         if (startWorker)
             _ = RunQueueAsync();
+        UpdateQueueLabel();
     }
 
     /// <summary>
@@ -1537,36 +1949,101 @@ public partial class LibraryView : UserControl
     {
         if (row.Game == null)
             return;
-        string id;
+        string? activePs4Id = null;
+        Ps4SessionInfo? activePs4Session = null;
+        int activePs4Gen = 0;
+        bool activePs4UsedTrickle = false;
+        bool startWorker = false;
+        string id = "";
         bool requeueFresh = false;
         lock (_runLock)
         {
-            if (!_pathIds.TryGetValue(row.Game.Path, out id!))
-                return;
-            _speedSamples.Remove(row);
-            _stallSince.Remove(row);
-            // If an archived row's lease was already released (e.g. failed/stalled),
-            // re-queue it so PushOneAsync prepares a fresh source cleanly while preserving coverage.
-            if (row.Game.IsArchived && !_activeArchiveLeases.ContainsKey(id))
+            if (_activeIds.TryGetValue(row, out var existingActiveId) &&
+                (_ps4Sessions.TryGetValue(row, out activePs4Session) || IsPs4Target(row)))
             {
-                requeueFresh = true;
-                _resumePreserveCoverage.Add(row);
-                _runQueue.Remove(row);
-                _runQueue.Insert(0, row);
+                activePs4Id = existingActiveId;
+                row.IsPaused = false;
+                row.CanResume = false;
+                _activeIdle[row] = 0;
+                _activeSince[row] = DateTime.UtcNow;
+                _speedSamples.Remove(row);
+                _stallSince.Remove(row);
+                _pausedOrRevokedIds.Remove(activePs4Id);
+                _etaHasBaseline = false;
+                _ps4CoverageRows.Add(row);
+                if (activePs4Session != null)
+                {
+                    activePs4Session.HasResumed = true;
+                    activePs4Gen = ++activePs4Session.PauseOpGen;
+                    activePs4UsedTrickle = activePs4Session.UsedTrickleFallback;
+                    activePs4Session.UsedTrickleFallback = false;
+                }
+                if (!_running)
+                {
+                    _running = true;
+                    startWorker = true;
+                }
             }
             else
             {
-                _activeIds[row] = id;
-                _activeIdle[row] = 0;
-                _activeSince[row] = DateTime.UtcNow;
-            }
-            row.CanResume = false;
-            if (!_running)
-            {
-                _running = true;
-                _ = RunQueueAsync();
+                if (!_pathIds.TryGetValue(row.Game.Path, out id!))
+                    return;
+                _speedSamples.Remove(row);
+                _stallSince.Remove(row);
+                _pausedOrRevokedIds.Remove(id);
+                _etaHasBaseline = false;
+                if (IsPs4Target(row))
+                    _ps4CoverageRows.Add(row);
+                // If an archived row's lease was already released (e.g. failed/stalled),
+                // re-queue it so PushOneAsync prepares a fresh source cleanly while preserving coverage.
+                if (row.Game.IsArchived && !_activeArchiveLeases.ContainsKey(id))
+                {
+                    requeueFresh = true;
+                    _resumePreserveCoverage.Add(row);
+                    _runQueue.Remove(row);
+                    _runQueue.Insert(0, row);
+                }
+                else
+                {
+                    _activeIds[row] = id;
+                    _activeIdle[row] = 0;
+                    _activeSince[row] = DateTime.UtcNow;
+                }
+                row.CanResume = false;
+                if (!_running)
+                {
+                    _running = true;
+                    startWorker = true;
+                }
             }
         }
+        if (activePs4Id != null)
+        {
+            GetActiveStreamingSource(activePs4Id)?.ResumeReadAhead();
+            _server?.Unrevoke(activePs4Id);
+            if (activePs4Session == null || activePs4Session.Method == Ps4InstallMethod.GoldHen ||
+                activePs4UsedTrickle || _server?.IsStreamPaused(activePs4Id) == true)
+            {
+                _server?.ResumeStream(activePs4Id);
+            }
+            if (activePs4Session != null && !activePs4UsedTrickle &&
+                activePs4Session.Method is Ps4InstallMethod.NexHen or Ps4InstallMethod.FlatzRpi)
+            {
+                ResumePs4ActiveRow(row, activePs4Id, activePs4Session, activePs4Gen, activePs4UsedTrickle);
+            }
+            if (startWorker)
+                _ = RunQueueAsync();
+            Post(() =>
+            {
+                row.IsPaused = false;
+                row.State = "sending";
+                row.Message = "resuming…";
+                UpdateQueueLabel();
+            });
+            return;
+        }
+        if (startWorker)
+            _ = RunQueueAsync();
         if (requeueFresh)
         {
             if (_server != null && _server.ActiveRequestsFor(id) == 0)
@@ -1601,14 +2078,14 @@ public partial class LibraryView : UserControl
     private void TogglePauseAll()
     {
         bool anyRunning = _m.Queue.Any(q => !q.IsSent && !q.IsPaused &&
-            q.State is "queued" or "sending" or "copying");
+            q.State is "queued" or "preparing" or "extracting" or "sending" or "copying");
         if (anyRunning)
         {
             // Pause everything, row by row (same resumable path as ⏸).
             foreach (var q in _m.Queue.ToList())
             {
                 if (!q.IsSent && !q.IsPaused &&
-                    q.State is "queued" or "sending" or "copying")
+                    q.State is "queued" or "preparing" or "extracting" or "sending" or "copying")
                     TogglePause(q);
             }
             _m.Status = "Paused — press ▶ Resume all to continue.";
@@ -1626,6 +2103,19 @@ public partial class LibraryView : UserControl
                 {
                     if (q.IsSent)
                         continue;
+                    if (_inFlightPushes.TryGetValue(q, out var inflight))
+                    {
+                        inflight.PauseRequested = false;
+                        q.IsPaused = false;
+                        q.Message = Volatile.Read(ref inflight.PushSent) ? "pushing…" : "waiting…";
+                        continue;
+                    }
+                    if (_activeIds.ContainsKey(q))
+                    {
+                        if (q.IsPaused)
+                            toResume.Add(q);
+                        continue;
+                    }
                     if (q.IsPaused && q.CanResume && q.Game != null && _pathIds.ContainsKey(q.Game.Path))
                     {
                         toResume.Add(q);
@@ -1656,10 +2146,7 @@ public partial class LibraryView : UserControl
                 }
             }
             foreach (var q in toResume)
-            {
-                q.IsPaused = false;
                 ResumeRow(q);
-            }
             if (startWorker)
                 _ = RunQueueAsync();
             _m.Status = "Resuming…";
@@ -1680,6 +2167,8 @@ public partial class LibraryView : UserControl
         lock (_runLock)
         {
             _resumePreserveCoverage.Remove(row);
+            _ps4Sessions.Remove(row);
+            _ps4CoverageRows.Remove(row);
             _runQueue.Remove(row);
             _runQueue.Insert(0, row);
             if (!_running)
@@ -2699,12 +3188,15 @@ public partial class LibraryView : UserControl
         int failed = _m.Queue.Count(q => q.State == "failed");
         _m.QueueLabel = _m.Queue.Count == 0 ? "Queue is empty" : $"{done}/{_m.Queue.Count} sent" + (failed > 0 ? $", {failed} failed" : "");
         RefreshReorderFlags();
-        // Global switch follows the rows: anything running -> offer Pause
-        // all, everything parked -> offer Resume all. Control touch via Post
-        // (this also runs on worker threads).
+        // Global switch follows pausable rows: show Resume all only when at
+        // least one pausable row is paused and none are running; empty queue
+        // or only sent/failed rows default to Pause all. Control touch via
+        // Post (this also runs on worker threads).
         bool anyRunning = _m.Queue.Any(q => !q.IsSent && !q.IsPaused &&
-            q.State is "queued" or "sending" or "copying");
-        string label = anyRunning ? "⏸ Pause all" : "▶ Resume all";
+            q.State is "queued" or "preparing" or "extracting" or "sending" or "copying");
+        bool anyPaused = _m.Queue.Any(q => !q.IsSent && q.IsPaused &&
+            q.State is "queued" or "preparing" or "extracting" or "sending" or "copying");
+        string label = (!anyRunning && anyPaused) ? "▶ Resume all" : "⏸ Pause all";
         Post(() =>
         {
             var b = this.FindControl<Button>("BtnPauseAll");
@@ -3233,7 +3725,9 @@ public partial class LibraryView : UserControl
                 // A fresh catalog fetch (console Refresh) means fresh intent
                 // to serve: heal ids stuck revoked by an old cancel/pause,
                 // which otherwise 404 both /pkg and /icon forever on web installs.
-                _server?.Unrevoke(id);
+                // Never unrevoke an id that belongs to a currently paused or revoked row.
+                if (!IsIdPausedOrRevoked(id))
+                    _server?.Unrevoke(id);
                 bool hasIcon = false;
                 // Patches/DLCs often bundle no icon: fall back to the base
                 // game's cover so every web card has one.
@@ -3309,6 +3803,11 @@ public partial class LibraryView : UserControl
                         bool held = false;
                         foreach (var a in _activeIds.Keys)
                         {
+                            if (a.IsPaused)
+                            {
+                                held = true;
+                                break;
+                            }
                             DateTime lastT;
                             if (_stallSince.TryGetValue(a, out var st))
                                 lastT = st.T;
@@ -3335,11 +3834,13 @@ public partial class LibraryView : UserControl
             // Exited inner loop: drained. Late arrivals (enqueued just now)
             // must not get stranded: re-check atomically.
             bool done;
+            bool anyPausedQueued = false;
             lock (_runLock)
             {
                 // A queue of only paused rows is idle: the worker exits,
                 // resume restarts it.
                 bool pending = _runQueue.Any(q => !q.IsPaused);
+                anyPausedQueued = _runQueue.Any(q => q.IsPaused);
                 if (pending || _activeIds.Count > 0)
                 {
                     done = false;
@@ -3352,7 +3853,8 @@ public partial class LibraryView : UserControl
             }
             if (done)
             {
-                Post(() => { _m.Status = "Queue finished."; _m.EtaText = ""; _m.SpeedText = ""; });
+                if (!anyPausedQueued)
+                    Post(() => { _m.Status = "Queue finished."; _m.EtaText = ""; _m.SpeedText = ""; });
                 Post(() => _m.IsSending = false);
                 return;
             }
@@ -3522,9 +4024,11 @@ public partial class LibraryView : UserControl
 
         void AbortCancelledPush()
         {
+            bool pausedOnly = Volatile.Read(ref inFlight.PauseRequested) && !Volatile.Read(ref inFlight.Cancelled);
             lock (_runLock)
                 RemoveInFlightPushLocked(item, inFlight);
-            _server?.Revoke(id);
+            if (!pausedOnly)
+                _server?.Revoke(id);
             ReleaseArchiveLease(id, force: true);
         }
 
@@ -3534,6 +4038,7 @@ public partial class LibraryView : UserControl
             _idGames[id] = item.Game;
             _pendingReleaseLeaseIds.Remove(id);
             _webPullEndedUtc.Remove(id);
+            _pausedOrRevokedIds.Remove(id);
             preserveCoverage = _resumePreserveCoverage.Remove(item);
             if (item.Game.IsSolidDeferred)
                 _solidArchiveRows.Add(item);
@@ -3758,6 +4263,8 @@ public partial class LibraryView : UserControl
             }
 
             _server!.Unrevoke(id);
+            if (_server.IsStreamPaused(id))
+                _server.ResumeStream(id);
             string url = _server!.UrlForPkg(_m.PcIp, id);
             // Build full PKG metadata off the UI thread (from warmed RAM prefix for live streams)
             // so icons, digests, and PS4 routing are valid before pushing to PS4.
@@ -3828,6 +4335,23 @@ public partial class LibraryView : UserControl
                 item.Message = "pushing…";
                 _m.Status = $"Installing PKG: {pushTitle}";
             });
+            if (IsPushCancelled() || Volatile.Read(ref inFlight.PauseRequested))
+            {
+                AbortCancelledPush();
+                return;
+            }
+            lock (_runLock)
+            {
+                if (inFlight.PauseRequested || inFlight.Cancelled || pushCt.IsCancellationRequested)
+                {
+                    RemoveInFlightPushLocked(item, inFlight);
+                    if (inFlight.Cancelled)
+                        _server?.Revoke(id);
+                    ReleaseArchiveLease(id, force: true);
+                    return;
+                }
+                Volatile.Write(ref inFlight.PushSent, true);
+            }
             // PS4: trust the IP like DPI does — no detect gate. RPI post
             // first (cheap, clean .pkg URL), GoldHEN inject as fallback with the
             // JSON manifest URL in the struct (DPI RegisterJSON protocol:
@@ -3836,9 +4360,14 @@ public partial class LibraryView : UserControl
             {
                 Post(() => { item.Message = "pushing via PS4…"; });
                 string method4 = "rpi";
-                bool ok4;
-                string reply4;
-                (ok4, reply4) = await Ps4Installer.PushRpiAsync(_m.PsIp, url, pushTitle, iconUrl);
+                var rpi = await Ps4Installer.PushRpiAsync(_m.PsIp, url, pushTitle, iconUrl);
+                bool ok4 = rpi.Ok;
+                string reply4 = rpi.Reply;
+                Ps4InstallMethod ps4Method = rpi.Method;
+                long? ps4TaskId = rpi.TaskId;
+                string? ps4TargetUrl = rpi.TargetUrl ?? url;
+                if (ok4 && ps4Method == Ps4InstallMethod.NexHen)
+                    method4 = "nexhen";
                 if (!ok4)
                 {
                     try
@@ -3909,6 +4438,12 @@ public partial class LibraryView : UserControl
                     ok4 = g.Ok;
                     reply4 = g.Reply;
                     method4 = "goldhen";
+                    if (ok4)
+                    {
+                        ps4Method = Ps4InstallMethod.GoldHen;
+                        ps4TaskId = null;
+                        ps4TargetUrl = url;
+                    }
                 }
                 try
                 {
@@ -3919,15 +4454,32 @@ public partial class LibraryView : UserControl
                 }
                 catch { }
                 bool cancelled4;
+                bool pauseImmediately = false;
+                Ps4SessionInfo? session4 = null;
                 lock (_runLock)
                 {
                     RemoveInFlightPushLocked(item, inFlight);
                     cancelled4 = inFlight.Cancelled || pushCt.IsCancellationRequested;
                     if (!cancelled4 && ok4)
                     {
+                        session4 = new Ps4SessionInfo
+                        {
+                            Method = ps4Method,
+                            RemoteTaskId = ps4TaskId,
+                            TargetUrl = ps4TargetUrl,
+                        };
+                        _ps4Sessions[item] = session4;
                         _activeIds[item] = id;
                         _activeIdle[item] = 0;
                         _activeSince[item] = DateTime.UtcNow;
+                        if (inFlight.PauseRequested && item.IsPaused)
+                        {
+                            session4.PauseOpGen++;
+                            item.CanResume = true;
+                            _pausedOrRevokedIds.Add(id);
+                            _etaHasBaseline = false;
+                            pauseImmediately = true;
+                        }
                     }
                 }
                 if (cancelled4)
@@ -3948,6 +4500,17 @@ public partial class LibraryView : UserControl
                     });
                     ReleaseArchiveLease(id);
                     return;
+                }
+                if (pauseImmediately && session4 != null)
+                {
+                    PausePs4ActiveRow(item, id, session4);
+                    Post(UpdateQueueLabel);
+                    return;
+                }
+                if (session4 != null && ps4Method == Ps4InstallMethod.NexHen &&
+                    !ps4TaskId.HasValue && !string.IsNullOrEmpty(ps4TargetUrl))
+                {
+                    ResolveNexHenTaskIdAsync(item, session4);
                 }
                 Post(() =>
                 {
@@ -4054,6 +4617,10 @@ public partial class LibraryView : UserControl
             _activeSince.Remove(item);
             _stallSince.Remove(item);
             _speedSamples.Remove(item);
+            _ps4Sessions.Remove(item);
+            _ps4CoverageRows.Remove(item);
+            if (releaseId != null)
+                ClearPausedOrRevokedIfUnusedLocked(releaseId);
         }
         if (releaseId != null)
             ReleaseArchiveLease(releaseId);
@@ -4181,7 +4748,7 @@ public partial class LibraryView : UserControl
         bool installActive;
         lock (_runLock)
         {
-            installActive = _activeIds.Count > 0;
+            installActive = _activeIds.Keys.Any(q => !q.IsPaused);
         }
         if (!installActive)
             Post(() => { _m.SpeedText = ""; _m.EtaText = ""; });
@@ -4252,24 +4819,38 @@ public partial class LibraryView : UserControl
         var giveUp = new List<QueueItem>();
         var stalled = new List<QueueItem>();
         long totalSize = 0, totalServed = 0;
+        int unpausedCount = 0;
         foreach (var (item, id, _, _) in snap)
         {
             long size = item.Game.SizeBytes;
             long rawServed = _server!.ServedFor(id);
             int activeReqs = _server!.ActiveRequestsFor(id);
             bool isArchivedActive;
+            bool isPausedRow;
+            bool isPs4Coverage;
             StreamingArchiveRangeSource? streamSrc = null;
             bool isSolidRow;
             lock (_runLock)
             {
                 if (!_activeIds.ContainsKey(item))
                     continue;
+                isPausedRow = item.IsPaused;
                 isArchivedActive = _activeArchiveLeases.TryGetValue(id, out var activeLease);
                 streamSrc = activeLease?.StreamingSource;
                 isSolidRow = _solidArchiveRows.Contains(item) || item.Game.IsSolidDeferred;
+                isPs4Coverage = _ps4CoverageRows.Contains(item) ||
+                    (_ps4Sessions.TryGetValue(item, out var ps) && ps.HasResumed);
             }
-            long covered = isArchivedActive ? _server!.UniqueBytesServedFor(id) : rawServed;
-            long shownDelta = isArchivedActive && size > 0 ? Math.Min(size, covered) : (isArchivedActive ? covered : rawServed);
+            if (isPausedRow)
+            {
+                if (streamSrc != null && activeReqs == 0 && !streamSrc.IsReadAheadPaused)
+                    streamSrc.PauseReadAhead();
+                continue;
+            }
+            bool useCoverage = isArchivedActive || isPs4Coverage;
+            long covered = useCoverage ? _server!.UniqueBytesServedFor(id) : rawServed;
+            long shownDelta = useCoverage && size > 0 ? Math.Min(size, covered) : (useCoverage ? covered : rawServed);
+            unpausedCount++;
             totalSize += size;
             totalServed += size > 0 ? Math.Min(shownDelta, size) : shownDelta;
 
@@ -4282,9 +4863,9 @@ public partial class LibraryView : UserControl
 
             lock (_runLock)
             {
-                if (!_activeIds.ContainsKey(item))
+                if (!_activeIds.ContainsKey(item) || item.IsPaused)
                     continue;
-                bool completed = isArchivedActive
+                bool completed = useCoverage
                     ? _server!.IsTransferComplete(id, size)
                     : IsDownloaded(rawServed, size);
                 if (completed)
@@ -4335,6 +4916,8 @@ public partial class LibraryView : UserControl
                 string rsp = rawServed == 0 ? "" : TrackRowSpeed(item, rawServed);
                 Post(() =>
                 {
+                    if (row.IsPaused)
+                        return;
                     row.Percent = size <= 0 ? 100 : Math.Min(100, shownDelta * 100.0 / size);
                     row.Message = shownDelta == 0
                         ? (streamActivelySkipping ? "seeking solid archive…" : "queued on console…")
@@ -4345,7 +4928,7 @@ public partial class LibraryView : UserControl
         }
         if (done.Count == 0 && giveUp.Count == 0 && stalled.Count == 0)
         {
-            UpdateEta(snap.Count, totalSize, totalServed);
+            UpdateEta(unpausedCount, totalSize, totalServed);
             PassiveProgressTick();
             return;
         }
@@ -4360,12 +4943,15 @@ public partial class LibraryView : UserControl
                 {
                     toRelease.Add((rid, force));
                     _webPullEndedUtc[rid] = endedNow;
+                    ClearPausedOrRevokedIfUnusedLocked(rid);
                 }
                 _activeIdle.Remove(item);
                 _activeSince.Remove(item);
                 _stallSince.Remove(item);
                 _speedSamples.Remove(item);
                 _solidArchiveRows.Remove(item);
+                _ps4Sessions.Remove(item);
+                _ps4CoverageRows.Remove(item);
             }
         }
         foreach (var (rid, force) in toRelease)
@@ -4398,15 +4984,20 @@ public partial class LibraryView : UserControl
             });
         }
         long remSize = 0, remServed = 0;
-        int remCount;
+        int remCount = 0;
         lock (_runLock)
         {
-            remCount = _activeIds.Count;
             foreach (var kv in _activeIds)
             {
+                if (kv.Key.IsPaused)
+                    continue;
+                remCount++;
                 long rs = kv.Key.Game.SizeBytes;
                 remSize += rs;
-                long rv = _activeArchiveLeases.ContainsKey(kv.Value)
+                bool useCov = _activeArchiveLeases.ContainsKey(kv.Value) ||
+                    _ps4CoverageRows.Contains(kv.Key) ||
+                    (_ps4Sessions.TryGetValue(kv.Key, out var ps) && ps.HasResumed);
+                long rv = useCov
                     ? _server!.UniqueBytesServedFor(kv.Value)
                     : _server!.ServedFor(kv.Value);
                 remServed += rs > 0 ? Math.Min(rv, rs) : rv;
@@ -4440,7 +5031,7 @@ public partial class LibraryView : UserControl
                     _passiveLast.Remove(k);
             foreach (var q in rows)
             {
-                if (q.IsSent || _activeIds.ContainsKey(q))
+                if (q.IsSent || q.IsPaused || _activeIds.ContainsKey(q))
                     continue;
                 if (q.State is not ("queued" or "sending"))
                     continue;
@@ -4463,7 +5054,7 @@ public partial class LibraryView : UserControl
             string rsp = TrackRowSpeed(row, delta);
             Post(() =>
             {
-                if (row.IsSent || row.State is not ("queued" or "sending"))
+                if (row.IsSent || row.IsPaused || row.State is not ("queued" or "sending"))
                     return;
                 row.Percent = size <= 0 ? 100 : Math.Min(100, delta * 100.0 / size);
                 row.Message = $"{Program.FormatSize(delta)} / {Program.FormatSize(size)} (console pulling…)" +
@@ -4489,17 +5080,28 @@ public partial class LibraryView : UserControl
             speed = "";
             _lastSpeed = 0;
             _etaLastServed = 0;
+            _etaHasBaseline = false;
             _etaLastTime = DateTime.UtcNow;
         }
         else
         {
             var now = DateTime.UtcNow;
-            double dt = (now - _etaLastTime).TotalSeconds;
-            if (dt >= 1)
+            if (!_etaHasBaseline || totalServed < _etaLastServed)
             {
-                _lastSpeed = Math.Max(0, (totalServed - _etaLastServed) / dt);
-                _etaLastTime = now;
+                _etaHasBaseline = true;
                 _etaLastServed = totalServed;
+                _etaLastTime = now;
+                _lastSpeed = 0;
+            }
+            else
+            {
+                double dt = (now - _etaLastTime).TotalSeconds;
+                if (dt >= 1)
+                {
+                    _lastSpeed = Math.Max(0, (totalServed - _etaLastServed) / dt);
+                    _etaLastTime = now;
+                    _etaLastServed = totalServed;
+                }
             }
             speed = FormatSpeed(_lastSpeed);
             if (totalSize > 0 && totalServed >= totalSize)
@@ -4602,7 +5204,7 @@ public partial class LibraryView : UserControl
     private bool HasActiveSendRows()
     {
         lock (_runLock)
-            return _activeIds.Count > 0;
+            return _activeIds.Keys.Any(q => !q.IsPaused);
     }
 
     /// <summary>1s UI tick for console-web (non-Send-PKG) downloads: live
