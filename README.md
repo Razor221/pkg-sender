@@ -1,6 +1,39 @@
 # PS4 PS5 PKG Sender
 
-**PKG Sender** installs PlayStation games over LAN from your PC: pick games, they queue up and install on the console. No USB juggling, no manual IP typing. PS5 **PKG** games install fine, no FPKG patching needed on your side. Disc images (`.exfat` / `.ffpfsc` / `.ffpkg`) copy straight to `/data/homebrew`.
+> **Enhanced Fork** of upstream [Loopayeh/pkg-sender](https://github.com/Loopayeh/pkg-sender). Upstream attribution, license, and plain `.pkg` / PS5 behavior are preserved in full; see [What's New in This Enhanced Fork](#whats-new-in-this-enhanced-fork) for the additions below.
+
+**PKG Sender** installs PlayStation games over LAN from your PC: pick games from loose `.pkg` files or directly from `.zip`, `.7z`, and `.rar` archives without extraction, and they queue up and install on the console. No USB juggling, no manual IP typing. PS5 **PKG** games install fine, no FPKG patching needed on your side. Disc images (`.exfat` / `.ffpfsc` / `.ffpkg`) copy straight to `/data/homebrew`.
+
+## What's New in This Enhanced Fork
+
+### 1. Zero-Extraction Archive Streaming
+
+- **Supported formats:** Pure managed C# (`SharpCompress` in `LoopDPI.Core`) direct HTTP Range streaming of `.pkg` files inside `.zip` (Store & Deflate), `.7z`, and `.rar` (RAR4/RAR5) archives with **zero `%TEMP%` extraction** by default.
+- **Zero-copy Store `.zip`:** Single-volume, unencrypted Store `.zip` entries stream directly from their raw file offset (`StoreZipRangeSource`) with full multi-piece Range support.
+- **Bounded-RAM live streaming:** Compressed, solid, encrypted, and multi-volume archives use `StreamingArchiveRangeSource` (lazy-allocated 16 MiB pinned RAM prefix + 64 MiB bounded rolling RAM ring buffer with a 16 MiB retry history reserve, keeping total RAM bounded under ~100 MiB), with generation-guarded reopen on backward seeks and bounded transient I/O retries.
+- **Multi-volume & solid archives:** Automatic volume resolution and completeness checks (`ArchiveVolumeResolver`) for `.7z.001`+, `.part1.rar`+, legacy `.rar`/`.r00`+, `.zip.001`+, and `.z01`+`.zip`, bounded LRU handle pooling (`LazyFileHandlePool`, max 12 open handles), and sequential dictionary draining for solid RAR archives.
+- **Multi-PKG picker & password dialogs:** Archives with multiple `.pkg` files open `ArchivePickerDialog` (showing title, platform/role/Title ID/version, entry path, and size). Entry-encrypted and header-encrypted archives open `ArchivePasswordDialog` with inline async validation and session-only in-memory storage (`ArchivePasswordStore` — passwords are never written to disk or logs).
+- **Prefix-buffered scanning & lazy catalog:** Library scanning reads PKG headers/icons from forward-only archive streams via a fail-fast 16 MiB `PrefixBufferedSeekStream` (deferring deep solid entries >32 MiB until transfer warm-up). Shared console-browser `/catalog` archive entries use `LazyCatalogArchiveSource` (zero open handles until the console pulls `/pkg/{id}`, auto-releasing idle leases after 2 minutes).
+- **Optional temp extraction cache:** An opt-in **Extract compressed archives to temp folder** toggle and configurable temp directory live in **Settings** (off by default; available for PS5 16-segment pulls or unstable connections, with free-space checks and one-click cache clear).
+
+### 2. Native PS4 nexHEN `:12800` Support
+
+- **Drop-in compatibility:** Works automatically with **nexHEN's built-in `:12800` PKG installer** alongside classic **flatz Remote Package Installer** (`:12800`), **GoldHEN Payload Server** (`:9090`/`:9021`/`:9020`), and PS5 `pkg-receiver.elf` (`:12800`).
+- **Online detection:** The `GET /api` probe recognizes both flatz RPI (`"Unsupported method"`) and nexHEN (`HTTP 405 Method Not Allowed` with `"fail"` and `"must be a POST"`).
+- **Automatic raw-URL retry:** Sends percent-encoded URLs first (preserving flatz RPI and PS5 `pkg-receiver.elf` compatibility); if nexHEN replies with `HTTP 400` (`"Expected an absolute .pkg path or an http(s) link"`), retries once using raw-scheme `http(s)://` URLs (spaces encoded as `%20`).
+- **Direct PS4 BGFT streaming:** Serves clean `.pkg` URLs (`/pkg/<id>.pkg`) directly to PS4 BGFT, including >4 GB single URLs without spawning `elfldr` or falling back to GoldHEN binloader injection.
+- **Diagnostic failure logging:** Failed `:12800` push replies are logged (`[rpi] ok=False ...`) to `push-debug.log` (under `%AppData%\PkgSender\` on Windows / `ApplicationData/PkgSender/` on Linux) before automatically falling back to GoldHEN.
+
+> **Note:** Remote pause/resume over PS4 `:12800` is not currently implemented.
+
+### 3. Hardened Range Serving & Automated Test Suite
+
+- **Hardened `RangeFileServer`:** HTTP/1.1 Keep-Alive pipelining, `HEAD` + `Range` (`206`/`416`), clean `.pkg` alias routing, HTTP `503 Service Unavailable` with `Retry-After` on streaming backpressure (suppressing `FileRequested` noise on rejected probes), socket disconnect monitoring during slow reads, per-write stall timeouts, no keep-alive reuse after short/aborted bodies, and interval-based byte-coverage completion checks (`IsTransferComplete`) with bounded CNT alignment tail slack and short-body `SendBufferSize` trimming.
+- **Automated tests (158 tests):** `CoreTests` covers archive discovery/multi-volume resolution, archive PKG header parsing, HTTP Range streaming and hardening, `TransferManager` archive pipelines, loopback flatz and nexHEN `:12800` RPI mocks, `PkgInfo`, `NetDiscovery`, `ReceiverDeployer`, and `UpdateService`:
+
+```sh
+dotnet test tests/coretests/CoreTests.csproj
+```
 
 ## Download
 
@@ -19,13 +52,14 @@ yay -S pkgsender-bin
 ```
 
 > ⚠ **`pkg-receiver.elf` is PS5 ONLY.** PS4 does NOT need any ELF — it uses
-> Remote Package Installer or GoldHEN (see [Tutorial — PS4](#tutorial--ps4)).
+> **nexHEN** (`:12800`), flatz **Remote Package Installer** (`:12800`), or
+> **GoldHEN** (see [Tutorial — PS4](#tutorial--ps4)).
 > Sending the ELF to a PS4 will not work.
 
 | Console | What runs on the console | Shipped where |
 | ------- | ------------------------ | ------------- |
 | PS5 | `pkg-receiver.elf` (send once via WebKit, stays listening on `12800`) | built into the app and included in the PC install folder |
-| PS4 | **Remote Package Installer** homebrew (port `12800`) **or** GoldHEN with Payload Server on (ports `9090`/`9021`/`9020`) — install either yourself | not shipped, get it from its own release |
+| PS4 | **nexHEN** built-in installer (port `12800`), **flatz Remote Package Installer** homebrew (port `12800`), **or** GoldHEN with Payload Server on (ports `9090`/`9021`/`9020`) — install/enable yourself | not shipped, get it from its own release |
 
 On first launch the About window opens (support links live there).
 
@@ -61,7 +95,7 @@ Open PKG Sender — it finds the console by itself (receiver beacon first, LAN s
 
 ### 3. Install a PKG game
 
-1. Press **Scan drives…** (or **+ Add folder**, or just drag files/folders onto the window), select games, press **Send PKG**.
+1. Press **Scan drives…** (or **+ Add folder**, or just drag `.pkg` files, `.zip`/`.7z`/`.rar` archives, or folders onto the window), select games, press **Send PKG**.
 2. Updates and DLCs stay glued to their base game (exact Title ID — regions stay separate). Click the 🔗 chip on a card to show only that family.
 3. Watch the send queue: per-file progress, pause, reorder, retry. Tick **PS4 console** only for PS4 targets (see below) — PS5 queues natively.
 
@@ -89,30 +123,30 @@ Select `.exfat` / `.ffpkg` / `.ffpfsc` rows and press **Copy images** — they l
 
 Jailbreak the PS4 and start **one** of these (the app tries them in this order):
 
-1. **Remote Package Installer (RPI)** — install the RPI `.pkg` on the PS4 and run it (serves its API on port `12800`). Easiest path, use this one. Get it from the author: <https://github.com/flatz/ps4_remote_pkg_installer> (Releases page).
-2. **GoldHEN with Payload Server enabled** — enable it in GoldHEN settings (ports `9090` / `9021` / `9020`). PKG Sender injects its installer payload itself; you install nothing extra.
+1. **nexHEN built-in `:12800` PKG installer or flatz Remote Package Installer (RPI)** — both serve their API on port `12800`. Easiest path, use this one. For classic RPI, get it from the author: <https://github.com/flatz/ps4_remote_pkg_installer> (Releases page).
+2. **GoldHEN with Payload Server enabled** — enable it in GoldHEN settings (ports `9090` / `9021` / `9020`). PKG Sender falls back to injecting its installer payload automatically if `:12800` is unavailable or rejects the push; you install nothing extra.
 
 ### 1b. Install speed (measured, same gigabit LAN)
 
 | Path | Typical speed | Why |
 | ---- | ------------- | --- |
-| RPI (recommended) | ~75 MB/s | RPI's own downloader, 2 parallel 16 MB streams |
+| `:12800` RPI / nexHEN (recommended) | ~75 MB/s *(measured on flatz RPI)* | flatz RPI's own downloader uses 2 parallel 16 MB streams; nexHEN streams directly via PS4 BGFT (including >4 GB single URLs without `elfldr`) |
 | GoldHEN | ~50 MB/s | BGFT pulls the manifest pieces strictly one-by-one in 16 MB chunks — a console-side pipeline cap, not your network |
 
-Reference points on the same setup: USB install ~100 MB/s, plain LAN file transfer ~100 MB/s, PKG Sender's own HTTP server benchmarks at 2000+ MB/s loopback. So if install speed matters, do not use the GoldHEN path — use RPI. No PC-side tuning raises the GoldHEN path further.
+Reference points on the same setup: USB install ~100 MB/s, plain LAN file transfer ~100 MB/s, PKG Sender's own HTTP server benchmarks at 2000+ MB/s loopback. So if install speed matters, do not use the GoldHEN path — use `:12800` (nexHEN or flatz RPI). No PC-side tuning raises the GoldHEN path further.
 
 ### 2. Connect and test
 
-Same network as the PC (see [LAN connection](#lan-connection)). Open PKG Sender — it finds the console by itself and the status shows which mode it found (`RPI` or `GoldHEN`).
+Same network as the PC (see [LAN connection](#lan-connection)). Open PKG Sender — it finds the console by itself and the status shows which mode it found (`RPI` for flatz or nexHEN `:12800`, or `GoldHEN`).
 
 ### 3. Install a PKG game
 
-1. Drag & drop the `.pkg` file onto the window — it goes **straight to the send queue** (nothing is added to the library). Or scan/add a folder and select games, then press **Send PKG**.
+1. Drag & drop a `.pkg` file or `.zip`/`.7z`/`.rar` archive onto the window — it goes **straight to the send queue** (multi-PKG archives open a picker dialog; encrypted archives prompt for a session-only password). Or scan/add a folder and select games, then press **Send PKG**.
 2. Tick **PS4 console** above the queue — PS4 installs go strictly one-by-one (a PS5 queues natively, a PS4 does not).
 3. What happens per mode:
-   - **RPI**: the PC sends the file URL to `http://<ps4>:12800/api/install`; the PS4 downloads and installs it itself. Watch it appear in RPI on the TV.
+   - **`:12800` (flatz RPI / nexHEN)**: the PC posts a clean `.pkg` URL (`/pkg/<id>.pkg`) to `http://<ps4>:12800/api/install` — percent-encoded first for flatz RPI compatibility, with an automatic raw-scheme URL retry on nexHEN's HTTP `400` validation reply. nexHEN streams directly via PS4 BGFT (including >4 GB single URLs without spawning `elfldr`). Failed `:12800` replies are logged to `push-debug.log` before falling back to GoldHEN.
    - **GoldHEN**: payload injection over the binloader ports, then the PS4 pulls the PKG from your PC. If the console reports a BGFT error (`0x80990033`), it couldn't reach `http://<pc-ip>:9898` — check the firewall rule and that the PC IP in the app is your real LAN address.
-4. The queue row stays live until the download finishes; **Resume** continues a stopped one instead of starting over.
+4. The queue row stays live and tracks served bytes until the download finishes; **Resume** re-serves the same URL so you can continue a stopped transfer from the console Downloads instead of starting over (remote pause/resume over PS4 `:12800` is not implemented).
 
 No FTP is involved on either console — all transfers are plain HTTP from the PC's file server (port `9898`).
 
@@ -134,7 +168,7 @@ You don't need to configure IP addresses manually.
 
 1. Connect your PC to the router using Ethernet or Wi-Fi.
 2. Connect your PS5/PS4 to the same router.
-3. Start the receiver (PS5) / RPI-HEN (PS4) on the console.
+3. Start the receiver (PS5) / nexHEN, RPI, or GoldHEN (PS4) on the console.
 4. Open PKG Sender — it discovers the console on your local network automatically.
 
 ### Method 2 — Direct Ethernet connection
@@ -177,7 +211,9 @@ The important part is that both devices are on the same subnet (`255.255.255.0`)
 - Right-click any game card or queue row: **Open file location** in Explorer, copy path / file name / Title ID, send PKG or copy images straight from the menu, and jump to the game's updates & DLC family
 - PS5 updates (LIH delta packages) show up as UPDATE cards; if the PS5 refuses a package the queue row fails fast with the SCE error code and a hint (wrong base version, missing base, no space, …)
 - Library: cover art, Title ID, version, size; filter PS5/PS4, sort name/size, search with in-bar clear (✕)
-- Add games three ways: **Scan drives…**, **+ Add folder**, or **drag & drop** files/folders onto the window
+- **Zero-extraction archive streaming:** Stream `.pkg` files straight from `.zip` (Store & Deflate), `.7z`, and `.rar` (RAR4/RAR5) archives — including multi-volume, solid, and encrypted/header-encrypted sets — with zero `%TEMP%` extraction by default, multi-PKG picker and session-only password dialogs, lazy console-browser `/catalog` sources, and an optional temp extraction cache in **Settings**
+- **PS4 nexHEN `:12800` support:** Recognizes nexHEN's HTTP `405` `/api` probe alongside flatz RPI, auto-retries with raw-scheme URLs on nexHEN HTTP `400`, streams >4 GB single URLs directly to PS4 BGFT without `elfldr`, and logs `:12800` failures to `push-debug.log` before falling back to GoldHEN
+- Add games three ways: **Scan drives…**, **+ Add folder**, or **drag & drop** `.pkg` files, `.zip`/`.7z`/`.rar` archives, or folders onto the window
 - Family linking: updates and DLCs stay glued to their base game (exact Title ID — regions stay separate); 🔗 chip shows the family, click to filter, click again to go back
 - Section tabs **All / Games / Updates / DLC / Images**: the DLC tab shows one folder per game (cover, DLC count, size) and base-game cards link straight to their Updates and DLC sections
 - Send queue with per-file progress, pause, reorder, retry, clear-done (orphaned rows included)
@@ -281,6 +317,8 @@ If you enjoy what I build and want to support my work, you can donate — every 
 - **Push goes through but download never starts** — allow inbound TCP port 9898: on Windows in Windows Firewall (the installer adds this rule plus UDP 12801 for beacons); on Linux, e.g. `sudo ufw allow 9898/tcp` or `sudo firewall-cmd --permanent --add-port=9898/tcp`.
 - **Console IP keeps changing (DHCP)** — just press **Send receiver**: it scans the LAN, switches to the console's new address and starts the receiver. Reopening the app also auto-detects a running receiver and offers the new address.
 - **Image cards without covers** — the header bridge needs `pkgviewer.py` next to the installed app (ships since 1.2.5) plus a Python with `mkpfs`; rescan after installing.
+- **PS4 `:12800` push falls back to GoldHEN or fails** — check `push-debug.log` under `%AppData%\PkgSender\` (Windows) or `ApplicationData/PkgSender/` (Linux) for the exact `[rpi] ok=False` reply returned by nexHEN or flatz RPI.
+- **Split or encrypted archives fail to open** — keep all volumes (`.7z.001`+, `.part1.rar`+, `.rar`/`.r00`+, `.zip.001`+, `.z01`+`.zip`) in the same folder with matching filenames; passwords entered in the prompt are kept in memory for the current session only.
 
 ## Build from source
 
@@ -304,7 +342,7 @@ On Linux the tar.gz and AppImage artifacts build with .NET 8 SDK only (`DOTNET=/
 
 This publishes linux-x64 to `dist/` and produces `PkgSender-X.Y.Z-linux-x64.tar.gz` and `.AppImage` there (the AppImage step downloads `appimagetool` when it is not installed). The `.deb` is built separately by the `Linux .deb` CI workflow.
 
-Automated tests (updater version/asset/network logic and the Linux tar.gz self-update contract) run with:
+Automated tests (158 tests covering archive discovery/multi-volume resolution, PKG header parsing, HTTP Range streaming & hardening, `TransferManager` archive pipelines, loopback flatz & nexHEN `:12800` RPI mocks, `NetDiscovery`, `ReceiverDeployer`, and the updater version/asset/network/Linux tar.gz contracts) run with:
 
 ```sh
 dotnet test tests/coretests/CoreTests.csproj

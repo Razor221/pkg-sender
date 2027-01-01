@@ -25,7 +25,7 @@
           <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#A1A1AA" LineHeight="19"
             Text="4. Open PKG Sender — it finds the console by itself and asks to switch if its address changed."/>
           <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#A1A1AA" LineHeight="19"
-            Text="5. Press Scan drives… (or + Add folder, or just drop files/folders onto the window), select games, press Send PKG."/>
+            Text="5. Press Scan drives… (or + Add folder, or just drop .pkg files, .zip/.7z/.rar archives, or folders onto the window), select games, press Send PKG."/>
           <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#A1A1AA" LineHeight="19"
             Text="6. Updates and DLCs stay glued to their base game (same title id, e.g. PPSA12345 — different region codes stay separate). Click the 🔗×N chip on a card to show only that family."/>
 
@@ -61,9 +61,23 @@
             </StackPanel>
           </Border>
 
-          <TextBlock Text="PS4 SPEED TIP" FontSize="10.5" FontWeight="Bold" Foreground="#E4E4E7" LetterSpacing="1.4" Margin="0,8,0,0"/>
+          <TextBlock Text="ARCHIVE STREAMING" FontSize="10.5" FontWeight="Bold" Foreground="#E4E4E7" LetterSpacing="1.4" Margin="0,8,0,0"/>
           <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#A1A1AA" LineHeight="19"
-            Text="On PS4 use Remote Package Installer (flatz, port 12800) — about 75 MB/s. The GoldHEN path tops out near 50 MB/s because the console fetches pieces one-by-one; that cap is on the console side, not your network. PKG Sender tries RPI first automatically."/>
+            Text="PKG Sender streams .pkg files directly from .zip (Store &amp; Deflate), .7z, and .rar (RAR4/RAR5) archives over HTTP with zero %TEMP% extraction by default. Single-volume unencrypted Store .zip entries serve zero-copy; compressed, solid, encrypted, and multi-volume entries use a bounded RAM prefix and rolling ring buffer."/>
+          <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#A1A1AA" LineHeight="19"
+            Text="• Multi-volume &amp; solid: supports .7z.001+, .part1.rar+, legacy .rar/.r00+, .zip.001+, and .z01+.zip — keep all volumes in the same folder. Solid RAR archives drain sequentially as needed."/>
+          <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#A1A1AA" LineHeight="19"
+            Text="• Picker &amp; passwords: archives with multiple .pkg files open a picker dialog; encrypted and header-encrypted archives prompt for a password stored in memory for the current session only (never saved to disk or logs)."/>
+          <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#A1A1AA" LineHeight="19"
+            Text="• Optional temp cache: off by default. Enable “Extract compressed archives to temp folder” in Settings only if you need PS5 16-segment pulls or extra resilience on unstable connections."/>
+
+          <TextBlock Text="PS4 INSTALLERS &amp; SPEED" FontSize="10.5" FontWeight="Bold" Foreground="#E4E4E7" LetterSpacing="1.4" Margin="0,8,0,0"/>
+          <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#A1A1AA" LineHeight="19"
+            Text="PKG Sender supports both nexHEN’s built-in :12800 PKG installer and classic Remote Package Installer (flatz, port 12800) automatically, falling back to GoldHEN Payload Server (9090/9021/9020) if :12800 is unavailable or fails."/>
+          <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#A1A1AA" LineHeight="19"
+            Text="• nexHEN :12800: auto-detected via HTTP 405 on /api, retries once with raw-scheme http(s):// URLs on nexHEN’s HTTP 400 validation reply, streams directly to PS4 BGFT (including &gt;4 GB single URLs without spawning elfldr), and logs :12800 failures to push-debug.log before trying GoldHEN. Remote pause/resume over PS4 :12800 is not implemented."/>
+          <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#A1A1AA" LineHeight="19"
+            Text="• Speed: flatz RPI reaches about 75 MB/s (2 parallel 16 MB streams). GoldHEN tops out near 50 MB/s because the console fetches pieces one-by-one; that cap is on the console side, not your network."/>
 
           <TextBlock Text="TROUBLESHOOTING" FontSize="10.5" FontWeight="Bold" Foreground="#E4E4E7" LetterSpacing="1.4" Margin="0,8,0,0"/>
           <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#A1A1AA" LineHeight="19"
@@ -74,6 +88,10 @@
             Text="• Push goes through but the download never starts — allow inbound TCP port 9898 in Windows Firewall (the installer adds this rule)."/>
           <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#A1A1AA" LineHeight="19"
             Text="• Console IP changes often (DHCP) — just press Send receiver; it scans the LAN and switches to the console's new address."/>
+          <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#A1A1AA" LineHeight="19"
+            Text="• PS4 :12800 push fails or falls back to GoldHEN — inspect push-debug.log (under %AppData%\PkgSender on Windows) for the [rpi] ok=False reply from nexHEN or flatz RPI."/>
+          <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#A1A1AA" LineHeight="19"
+            Text="• Multi-volume or encrypted archive won’t open — keep every part together in the same folder with matching names; session passwords clear when the app closes."/>
         </StackPanel>
       </ScrollViewer>
       <Button Grid.Row="2" Name="CloseButton" Content="Close" MinWidth="120" HorizontalAlignment="Right"
