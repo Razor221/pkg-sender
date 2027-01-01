@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -1291,99 +1292,108 @@ public sealed class RangeFileServer : IDisposable
                             return;
 
                         int bs = Math.Clamp(CopyBufferSize, 64 * 1024, 4 * 1024 * 1024);
-                        var buf = new byte[bs];
-                        while (length > 0 && !reqCts.IsCancellationRequested)
+                        var buf = ArrayPool<byte>.Shared.Rent(bs);
+                        var bufGuard = new BufferReturnGuard();
+                        try
                         {
-                            if (_revoked.ContainsKey(id))
+                            while (length > 0 && !reqCts.IsCancellationRequested)
                             {
-                                Log($"pkg revoke-abort@{curOffset}");
-                                break;
-                            }
-                            if (TryGetPauseState(id, out var pauseState))
-                            {
-                                if (pauseState.Mode == StreamPauseMode.ServiceUnavailable)
+                                if (_revoked.ContainsKey(id))
                                 {
-                                    Log($"pkg pause-abort@{curOffset} mode=ServiceUnavailable");
+                                    Log($"pkg revoke-abort@{curOffset}");
                                     break;
                                 }
-                                if (pauseState.Mode == StreamPauseMode.Hold)
+                                if (TryGetPauseState(id, out var pauseState))
                                 {
-                                    if (!wasInPauseWait || lastWaitMode != StreamPauseMode.Hold)
+                                    if (pauseState.Mode == StreamPauseMode.ServiceUnavailable)
                                     {
-                                        Log($"pkg pause-wait@{curOffset} mode=Hold");
-                                        wasInPauseWait = true;
-                                        lastWaitMode = StreamPauseMode.Hold;
-                                    }
-                                    var outcome = await WaitWhilePausedAsync(pauseState.WakeToken, cl.Client, reqCts.Token, Timeout.InfiniteTimeSpan);
-                                    if (outcome == PauseWaitOutcome.Disconnected)
-                                    {
-                                        Log($"pkg pause-disconnect@{curOffset} mode=Hold");
+                                        Log($"pkg pause-abort@{curOffset} mode=ServiceUnavailable");
                                         break;
                                     }
-                                    if (outcome == PauseWaitOutcome.Canceled || reqCts.IsCancellationRequested)
-                                        break;
-                                    continue;
-                                }
-                                if (pauseState.Mode == StreamPauseMode.Trickle)
-                                {
-                                    if (!wasInPauseWait || lastWaitMode != StreamPauseMode.Trickle)
+                                    if (pauseState.Mode == StreamPauseMode.Hold)
                                     {
-                                        Log($"pkg pause-wait@{curOffset} mode=Trickle");
-                                        wasInPauseWait = true;
-                                        lastWaitMode = StreamPauseMode.Trickle;
-                                        try { cl.NoDelay = true; } catch { }
-                                    }
-                                    var outcome = await WaitWhilePausedAsync(pauseState.WakeToken, cl.Client, reqCts.Token, trickleInterval);
-                                    if (outcome == PauseWaitOutcome.Disconnected)
-                                    {
-                                        Log($"pkg pause-disconnect@{curOffset} mode=Trickle");
-                                        break;
-                                    }
-                                    if (outcome == PauseWaitOutcome.Canceled || reqCts.IsCancellationRequested)
-                                        break;
-                                    if (outcome == PauseWaitOutcome.Woken)
+                                        if (!wasInPauseWait || lastWaitMode != StreamPauseMode.Hold)
+                                        {
+                                            Log($"pkg pause-wait@{curOffset} mode=Hold");
+                                            wasInPauseWait = true;
+                                            lastWaitMode = StreamPauseMode.Hold;
+                                        }
+                                        var outcome = await WaitWhilePausedAsync(pauseState.WakeToken, cl.Client, reqCts.Token, Timeout.InfiniteTimeSpan);
+                                        if (outcome == PauseWaitOutcome.Disconnected)
+                                        {
+                                            Log($"pkg pause-disconnect@{curOffset} mode=Hold");
+                                            break;
+                                        }
+                                        if (outcome == PauseWaitOutcome.Canceled || reqCts.IsCancellationRequested)
+                                            break;
                                         continue;
-
-                                    int tgot = await ReadWithDisconnectWatchAsync(fs, buf.AsMemory(0, 1), cl.Client, reqCts);
-                                    if (tgot == 0)
-                                    {
-                                        Log($"pkg EOF@{curOffset}");
-                                        break;
                                     }
-                                    await WriteWithTimeoutAsync(ns, buf.AsMemory(0, tgot), reqCts, writeTimeout);
-                                    await ns.FlushAsync(reqCts.Token).ConfigureAwait(false);
-                                    idStats.RecordWritten(inFlight, curOffset, tgot);
-                                    curOffset += tgot;
-                                    length -= tgot;
-                                    Progress?.Invoke(Interlocked.Add(ref _served, tgot), size);
-                                    continue;
-                                }
-                            }
-                            else if (wasInPauseWait)
-                            {
-                                Log($"pkg pause-wake@{curOffset} mode={lastWaitMode}");
-                                wasInPauseWait = false;
-                                lastWaitMode = StreamPauseMode.None;
-                                try { cl.NoDelay = false; } catch { }
-                            }
+                                    if (pauseState.Mode == StreamPauseMode.Trickle)
+                                    {
+                                        if (!wasInPauseWait || lastWaitMode != StreamPauseMode.Trickle)
+                                        {
+                                            Log($"pkg pause-wait@{curOffset} mode=Trickle");
+                                            wasInPauseWait = true;
+                                            lastWaitMode = StreamPauseMode.Trickle;
+                                            try { cl.NoDelay = true; } catch { }
+                                        }
+                                        var outcome = await WaitWhilePausedAsync(pauseState.WakeToken, cl.Client, reqCts.Token, trickleInterval);
+                                        if (outcome == PauseWaitOutcome.Disconnected)
+                                        {
+                                            Log($"pkg pause-disconnect@{curOffset} mode=Trickle");
+                                            break;
+                                        }
+                                        if (outcome == PauseWaitOutcome.Canceled || reqCts.IsCancellationRequested)
+                                            break;
+                                        if (outcome == PauseWaitOutcome.Woken)
+                                            continue;
 
-                            int want = (int)Math.Min(buf.Length, length);
-                            int got = await ReadWithDisconnectWatchAsync(fs, buf.AsMemory(0, want), cl.Client, reqCts);
-                            if (got == 0)
-                            {
-                                Log($"pkg EOF@{curOffset}");
-                                break;
+                                        int tgot = await ReadWithDisconnectWatchAsync(fs, buf.AsMemory(0, 1), cl.Client, reqCts, bufGuard);
+                                        if (tgot == 0)
+                                        {
+                                            Log($"pkg EOF@{curOffset}");
+                                            break;
+                                        }
+                                        await WriteWithTimeoutAsync(ns, buf.AsMemory(0, tgot), reqCts, writeTimeout, bufGuard);
+                                        await ns.FlushAsync(reqCts.Token).ConfigureAwait(false);
+                                        idStats.RecordWritten(inFlight, curOffset, tgot);
+                                        curOffset += tgot;
+                                        length -= tgot;
+                                        Progress?.Invoke(Interlocked.Add(ref _served, tgot), size);
+                                        continue;
+                                    }
+                                }
+                                else if (wasInPauseWait)
+                                {
+                                    Log($"pkg pause-wake@{curOffset} mode={lastWaitMode}");
+                                    wasInPauseWait = false;
+                                    lastWaitMode = StreamPauseMode.None;
+                                    try { cl.NoDelay = false; } catch { }
+                                }
+
+                                int want = (int)Math.Min(bs, length);
+                                int got = await ReadWithDisconnectWatchAsync(fs, buf.AsMemory(0, want), cl.Client, reqCts, bufGuard);
+                                if (got == 0)
+                                {
+                                    Log($"pkg EOF@{curOffset}");
+                                    break;
+                                }
+                                await WriteWithTimeoutAsync(ns, buf.AsMemory(0, got), reqCts, writeTimeout, bufGuard);
+                                idStats.RecordWritten(inFlight, curOffset, got);
+                                curOffset += got;
+                                length -= got;
+                                Progress?.Invoke(Interlocked.Add(ref _served, got), size);
                             }
-                            await WriteWithTimeoutAsync(ns, buf.AsMemory(0, got), reqCts, writeTimeout);
-                            idStats.RecordWritten(inFlight, curOffset, got);
-                            curOffset += got;
-                            length -= got;
-                            Progress?.Invoke(Interlocked.Add(ref _served, got), size);
+                            bodyComplete = length == 0;
+                            Log($"pkg sent@{start} bytes={end - start + 1 - length}");
+                            if (length > 0)
+                                Log($"pkg short@{start} left={length}");
                         }
-                        bodyComplete = length == 0;
-                        Log($"pkg sent@{start} bytes={end - start + 1 - length}");
-                        if (length > 0)
-                            Log($"pkg short@{start} left={length}");
+                        finally
+                        {
+                            if (!bufGuard.Abandoned)
+                                ArrayPool<byte>.Shared.Return(buf);
+                        }
                     }
                 }
                 finally
@@ -1504,32 +1514,60 @@ public sealed class RangeFileServer : IDisposable
         }
     }
 
+    private sealed class BufferReturnGuard
+    {
+        public bool Abandoned { get; private set; }
+        public void Abandon() => Abandoned = true;
+    }
+
+    private static void ObserveAbandonedTask(Task task)
+    {
+        _ = task.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
     private static async ValueTask<int> ReadWithDisconnectWatchAsync(
         Stream fs,
         Memory<byte> buffer,
         Socket socket,
-        CancellationTokenSource reqCts)
+        CancellationTokenSource reqCts,
+        BufferReturnGuard? bufGuard = null)
     {
         var readVt = fs.ReadAsync(buffer, reqCts.Token);
         if (readVt.IsCompletedSuccessfully)
             return readVt.Result;
 
         Task<int> readTask = readVt.AsTask();
-        while (true)
+        try
         {
-            try
+            while (true)
             {
-                return await readTask.WaitAsync(TimeSpan.FromSeconds(1), reqCts.Token).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                if (IsSocketDisconnected(socket))
+                try
                 {
-                    try { reqCts.Cancel(); } catch { }
-                    try { await readTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false); } catch { }
-                    throw new IOException("Client disconnected.");
+                    return await readTask.WaitAsync(TimeSpan.FromSeconds(1), reqCts.Token).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    if (IsSocketDisconnected(socket))
+                    {
+                        try { reqCts.Cancel(); } catch { }
+                        try { await readTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false); } catch { }
+                        throw new IOException("Client disconnected.");
+                    }
                 }
             }
+        }
+        catch
+        {
+            if (!readTask.IsCompleted)
+            {
+                bufGuard?.Abandon();
+                ObserveAbandonedTask(readTask);
+            }
+            throw;
         }
     }
 
@@ -1537,14 +1575,29 @@ public sealed class RangeFileServer : IDisposable
         NetworkStream ns,
         ReadOnlyMemory<byte> data,
         CancellationTokenSource reqCts,
-        TimeSpan timeout)
+        TimeSpan timeout,
+        BufferReturnGuard? bufGuard = null)
     {
         reqCts.CancelAfter(timeout);
+        Task? writeTask = null;
         try
         {
             var vt = ns.WriteAsync(data, reqCts.Token);
             if (!vt.IsCompletedSuccessfully)
-                await vt.AsTask().WaitAsync(timeout, reqCts.Token).ConfigureAwait(false);
+            {
+                writeTask = vt.AsTask();
+                await writeTask.WaitAsync(timeout, reqCts.Token).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            if (writeTask != null && !writeTask.IsCompleted)
+            {
+                try { reqCts.Cancel(); } catch { }
+                bufGuard?.Abandon();
+                ObserveAbandonedTask(writeTask);
+            }
+            throw;
         }
         finally
         {

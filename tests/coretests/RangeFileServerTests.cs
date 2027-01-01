@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -13,6 +14,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using LoopDPI.Core;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace LoopDPI.Core.Tests;
 
@@ -22,10 +24,12 @@ public class RangeFileServerTests : IDisposable
     private static int AllocPort() => Interlocked.Increment(ref _nextPort);
 
     private readonly string _dir;
+    private readonly ITestOutputHelper _output;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(10) };
 
-    public RangeFileServerTests()
+    public RangeFileServerTests(ITestOutputHelper output)
     {
+        _output = output;
         _dir = Path.Combine(Path.GetTempPath(), "pkgsender_rfstest_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_dir);
     }
@@ -567,6 +571,465 @@ public class RangeFileServerTests : IDisposable
         }
         finally
         {
+            server.Dispose();
+        }
+    }
+
+    private sealed class TrackingRangeSource : IRangeSource
+    {
+        private readonly byte[] _data;
+        private int _maxReadRequestSize;
+
+        public TrackingRangeSource(byte[] data) => _data = data;
+
+        public int MaxReadRequestSize => Volatile.Read(ref _maxReadRequestSize);
+        public void ResetMaxReadRequestSize() => Volatile.Write(ref _maxReadRequestSize, 0);
+
+        public long Length => _data.Length;
+
+        public Stream OpenAt(long offset) => new TrackingStream(this, (int)offset);
+
+        private void RecordRead(int count)
+        {
+            while (true)
+            {
+                int current = Volatile.Read(ref _maxReadRequestSize);
+                if (count <= current)
+                    return;
+                if (Interlocked.CompareExchange(ref _maxReadRequestSize, count, current) == current)
+                    return;
+            }
+        }
+
+        private sealed class TrackingStream : Stream
+        {
+            private readonly TrackingRangeSource _owner;
+            private int _pos;
+
+            public TrackingStream(TrackingRangeSource owner, int pos)
+            {
+                _owner = owner;
+                _pos = pos;
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => _owner._data.Length;
+            public override long Position { get => _pos; set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                _owner.RecordRead(count);
+                int take = Math.Min(count, _owner._data.Length - _pos);
+                if (take <= 0) return 0;
+                _owner._data.AsSpan(_pos, take).CopyTo(buffer.AsSpan(offset, take));
+                _pos += take;
+                return take;
+            }
+
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                _owner.RecordRead(buffer.Length);
+                int take = Math.Min(buffer.Length, _owner._data.Length - _pos);
+                if (take <= 0) return ValueTask.FromResult(0);
+                _owner._data.AsMemory(_pos, take).CopyTo(buffer);
+                _pos += take;
+                return ValueTask.FromResult(take);
+            }
+
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+                ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        }
+    }
+
+    private sealed class MemoryRangeSource : IRangeSource
+    {
+        private readonly byte[] _data;
+
+        public MemoryRangeSource(byte[] data) => _data = data;
+
+        public long Length => _data.Length;
+
+        public Stream OpenAt(long offset) =>
+            new MemoryStream(_data, (int)offset, _data.Length - (int)offset, writable: false);
+    }
+
+    private sealed class StuckReadRangeSource : IRangeSource
+    {
+        private readonly int _length;
+        private readonly TaskCompletionSource<bool> _readEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _releaseRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _poisonWritten = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public StuckReadRangeSource(int length) => _length = length;
+
+        public Task ReadEntered => _readEntered.Task;
+        public Task PoisonWritten => _poisonWritten.Task;
+        public void Release() => _releaseRead.TrySetResult(true);
+
+        public long Length => _length;
+
+        public Stream OpenAt(long offset) => new StuckStream(this, (int)offset);
+
+        private sealed class StuckStream : Stream
+        {
+            private readonly StuckReadRangeSource _owner;
+            private int _pos;
+
+            public StuckStream(StuckReadRangeSource owner, int pos)
+            {
+                _owner = owner;
+                _pos = pos;
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => _owner._length;
+            public override long Position { get => _pos; set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            public override int Read(byte[] buffer, int offset, int count) =>
+                ReadAsync(buffer.AsMemory(offset, count), CancellationToken.None).AsTask().GetAwaiter().GetResult();
+
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+                ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                if (_pos >= _owner._length || buffer.Length == 0)
+                    return 0;
+
+                // Deliberately ignore cancellationToken to simulate an uncancelable in-flight read holding buffer.
+                _owner._readEntered.TrySetResult(true);
+                await _owner._releaseRead.Task.ConfigureAwait(false);
+                buffer.Span.Fill(0xAA);
+                _owner._poisonWritten.TrySetResult(true);
+                int take = Math.Min(buffer.Length, _owner._length - _pos);
+                _pos += take;
+                return take;
+            }
+        }
+    }
+
+    private sealed class InterleavingRangeSource : IRangeSource
+    {
+        private readonly byte[] _data;
+        private readonly StuckReadRangeSource _stuck;
+        private int _triggered;
+
+        public InterleavingRangeSource(byte[] data, StuckReadRangeSource stuck)
+        {
+            _data = data;
+            _stuck = stuck;
+        }
+
+        public long Length => _data.Length;
+
+        public Stream OpenAt(long offset) => new InterleavingStream(this, (int)offset);
+
+        private sealed class InterleavingStream : Stream
+        {
+            private readonly InterleavingRangeSource _owner;
+            private int _pos;
+
+            public InterleavingStream(InterleavingRangeSource owner, int pos)
+            {
+                _owner = owner;
+                _pos = pos;
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => _owner._data.Length;
+            public override long Position { get => _pos; set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            public override int Read(byte[] buffer, int offset, int count) =>
+                ReadAsync(buffer.AsMemory(offset, count), CancellationToken.None).AsTask().GetAwaiter().GetResult();
+
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+                ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                int want = Math.Min(buffer.Length, _owner._data.Length - _pos);
+                if (want <= 0)
+                    return 0;
+
+                _owner._data.AsMemory(_pos, want).CopyTo(buffer);
+                _pos += want;
+
+                if (Interlocked.Exchange(ref _owner._triggered, 1) == 0)
+                {
+                    _owner._stuck.Release();
+                    await _owner._stuck.PoisonWritten.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+                }
+
+                return want;
+            }
+        }
+    }
+
+    [Fact]
+    public async Task CopyBuffer_NonPowerOfTwoSize_ExactBytes_ForFull200_Partial206_AndTrickleResume()
+    {
+        const int copyBufSize = 100_000;
+        var rentedSample = ArrayPool<byte>.Shared.Rent(copyBufSize);
+        try
+        {
+            Assert.True(rentedSample.Length > copyBufSize, $"Expected oversized bucket for {copyBufSize}, got {rentedSample.Length}.");
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rentedSample);
+        }
+
+        byte[] payload = new byte[350_000];
+        new Random(314159).NextBytes(payload);
+        var source = new TrackingRangeSource(payload);
+
+        int port = AllocPort();
+        using var server = new RangeFileServer(new Dictionary<string, string>(), port)
+        {
+            CopyBufferSize = copyBufSize,
+            PauseTrickleInterval = TimeSpan.FromMilliseconds(40),
+            WriteTimeout = TimeSpan.FromMilliseconds(250),
+        };
+        server.RegisterSource("npot", source);
+        server.Start();
+        try
+        {
+            // Full 200 OK GET.
+            source.ResetMaxReadRequestSize();
+            using (var resp200 = await _http.GetAsync($"http://127.0.0.1:{port}/pkg/npot.pkg"))
+            {
+                Assert.Equal(HttpStatusCode.OK, resp200.StatusCode);
+                Assert.Equal(payload.Length, resp200.Content.Headers.ContentLength);
+                byte[] body = await resp200.Content.ReadAsByteArrayAsync();
+                Assert.Equal(payload, body);
+            }
+            await WaitUntilAsync(() => server.ActiveRequestsFor("npot") == 0, TimeSpan.FromSeconds(2));
+            Assert.Equal(copyBufSize, source.MaxReadRequestSize);
+
+            // Multi-chunk 206 Range GET (12345..262344 = 250,000 bytes).
+            source.ResetMaxReadRequestSize();
+            using (var reqMulti = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/pkg/npot.pkg"))
+            {
+                reqMulti.Headers.Range = new RangeHeaderValue(12345, 262344);
+                using var respMulti = await _http.SendAsync(reqMulti);
+                Assert.Equal(HttpStatusCode.PartialContent, respMulti.StatusCode);
+                Assert.Equal(250_000, respMulti.Content.Headers.ContentLength);
+                byte[] body = await respMulti.Content.ReadAsByteArrayAsync();
+                Assert.Equal(payload.AsSpan(12345, 250_000).ToArray(), body);
+            }
+            await WaitUntilAsync(() => server.ActiveRequestsFor("npot") == 0, TimeSpan.FromSeconds(2));
+            Assert.Equal(copyBufSize, source.MaxReadRequestSize);
+
+            // Sub-chunk 206 Range GET (250000..299999 = 50,000 bytes).
+            source.ResetMaxReadRequestSize();
+            using (var reqSub = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/pkg/npot.pkg"))
+            {
+                reqSub.Headers.Range = new RangeHeaderValue(250_000, 299_999);
+                using var respSub = await _http.SendAsync(reqSub);
+                Assert.Equal(HttpStatusCode.PartialContent, respSub.StatusCode);
+                Assert.Equal(50_000, respSub.Content.Headers.ContentLength);
+                byte[] body = await respSub.Content.ReadAsByteArrayAsync();
+                Assert.Equal(payload.AsSpan(250_000, 50_000).ToArray(), body);
+            }
+            await WaitUntilAsync(() => server.ActiveRequestsFor("npot") == 0, TimeSpan.FromSeconds(2));
+            Assert.True(source.MaxReadRequestSize <= 50_000, $"Sub-chunk read exceeded remaining length: {source.MaxReadRequestSize}");
+
+            // Trickle-paused 206 Range GET (7777..349999 = 342,223 bytes) and resume.
+            source.ResetMaxReadRequestSize();
+            server.PauseStream("npot", StreamPauseMode.Trickle);
+            const int rangeStart = 7777;
+            int expectedLen = payload.Length - rangeStart;
+            using (var reqTrickle = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/pkg/npot.pkg"))
+            {
+                reqTrickle.Headers.Range = new RangeHeaderValue(rangeStart, payload.Length - 1);
+                using var respTrickle = await _http.SendAsync(reqTrickle, HttpCompletionOption.ResponseHeadersRead);
+                Assert.Equal(HttpStatusCode.PartialContent, respTrickle.StatusCode);
+                Assert.Equal(expectedLen, respTrickle.Content.Headers.ContentLength);
+
+                using var stream = await respTrickle.Content.ReadAsStreamAsync();
+                var received = new MemoryStream(expectedLen);
+                var tmp = new byte[64 * 1024];
+
+                while (received.Length < 4)
+                {
+                    int n = await stream.ReadAsync(tmp.AsMemory(0, tmp.Length));
+                    Assert.True(n > 0, "Stream closed unexpectedly during Trickle pause.");
+                    received.Write(tmp, 0, n);
+                }
+
+                server.ResumeStream("npot");
+                while (true)
+                {
+                    int n = await stream.ReadAsync(tmp.AsMemory(0, tmp.Length));
+                    if (n == 0)
+                        break;
+                    received.Write(tmp, 0, n);
+                }
+
+                Assert.Equal(expectedLen, received.Length);
+                Assert.Equal(payload.AsSpan(rangeStart, expectedLen).ToArray(), received.ToArray());
+            }
+            await WaitUntilAsync(() => server.ActiveRequestsFor("npot") == 0, TimeSpan.FromSeconds(2));
+            Assert.Equal(0, server.ActiveRequestsFor("npot"));
+            Assert.Equal(copyBufSize, source.MaxReadRequestSize);
+        }
+        finally
+        {
+            server.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task CopyBuffer_1MiB_PooledAcrossSequentialRangeGets_AvoidsPerRequestLohChurn()
+    {
+        const int copyBufSize = 1024 * 1024;
+        const int rangeLen = 1536 * 1024;
+        const int requestCount = 32;
+        const long maxAllowedAllocated = 16L * 1024 * 1024;
+
+        byte[] payload = new byte[4 * 1024 * 1024];
+        new Random(1337).NextBytes(payload);
+        var source = new MemoryRangeSource(payload);
+
+        int[] offsets = { 0, 512 * 1024, 1024 * 1024, 1536 * 1024, 2 * 1024 * 1024 };
+        var clientBuf = new byte[64 * 1024];
+
+        int port = AllocPort();
+        using var server = new RangeFileServer(new Dictionary<string, string>(), port)
+        {
+            CopyBufferSize = copyBufSize,
+        };
+        server.RegisterSource("pool", source);
+        server.Start();
+        try
+        {
+            async Task RunRangeGetAsync(int index)
+            {
+                int start = offsets[index % offsets.Length];
+                int end = start + rangeLen - 1;
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/pkg/pool.pkg");
+                req.Headers.Range = new RangeHeaderValue(start, end);
+                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+                Assert.Equal(HttpStatusCode.PartialContent, resp.StatusCode);
+                Assert.Equal(rangeLen, resp.Content.Headers.ContentLength);
+
+                using var stream = await resp.Content.ReadAsStreamAsync();
+                int totalRead = 0;
+                while (true)
+                {
+                    int n = await stream.ReadAsync(clientBuf.AsMemory(0, clientBuf.Length));
+                    if (n == 0)
+                        break;
+                    Assert.True(
+                        clientBuf.AsSpan(0, n).SequenceEqual(payload.AsSpan(start + totalRead, n)),
+                        $"Byte mismatch on req={index} offset={start + totalRead}");
+                    totalRead += n;
+                }
+                Assert.Equal(rangeLen, totalRead);
+            }
+
+            // Warm up JIT, keep-alive connection, and ArrayPool<byte>.Shared's 1 MiB bucket.
+            await RunRangeGetAsync(0);
+            await RunRangeGetAsync(1);
+            await WaitUntilAsync(() => server.ActiveRequestsFor("pool") == 0, TimeSpan.FromSeconds(2));
+
+            long minAllocated = long.MaxValue;
+            int attemptUsed = 0;
+            for (int attempt = 1; attempt <= 3; attempt++)
+            {
+                attemptUsed = attempt;
+                long before = GC.GetTotalAllocatedBytes(precise: true);
+                for (int i = 0; i < requestCount; i++)
+                    await RunRangeGetAsync(i);
+                long allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
+                if (allocated < minAllocated)
+                    minAllocated = allocated;
+
+                await WaitUntilAsync(() => server.ActiveRequestsFor("pool") == 0, TimeSpan.FromSeconds(2));
+                if (minAllocated < maxAllowedAllocated)
+                    break;
+                if (attempt < 3)
+                    await Task.Delay(100);
+            }
+
+            _output.WriteLine(
+                $"CopyBuffer 1 MiB pool test: minAllocated={minAllocated:N0} bytes ({minAllocated / (1024.0 * 1024.0):F2} MiB) over {requestCount} x 1.5 MiB Range GETs (attempt {attemptUsed})");
+            Assert.True(
+                minAllocated < maxAllowedAllocated,
+                $"Expected < {maxAllowedAllocated:N0} bytes allocated across {requestCount} Range GETs, got {minAllocated:N0} bytes.");
+        }
+        finally
+        {
+            server.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task CopyBuffer_AbandonedInFlightRead_IsNotReturnedToPool_NoCorruptionOnSubsequentRequest()
+    {
+        const int copyBufSize = 100_000;
+        var stuck = new StuckReadRangeSource(copyBufSize);
+
+        byte[] cleanPayload = new byte[copyBufSize];
+        var rng = new Random(4242);
+        rng.NextBytes(cleanPayload);
+        for (int i = 0; i < cleanPayload.Length; i++)
+        {
+            if (cleanPayload[i] == 0xAA)
+                cleanPayload[i] = 0x55;
+        }
+        var clean = new InterleavingRangeSource(cleanPayload, stuck);
+
+        int port = AllocPort();
+        using var server = new RangeFileServer(new Dictionary<string, string>(), port)
+        {
+            CopyBufferSize = copyBufSize,
+        };
+        server.RegisterSource("hung", stuck);
+        server.RegisterSource("clean", clean);
+        server.Start();
+
+        Task<HttpResponseMessage>? hungTask = null;
+        try
+        {
+            hungTask = _http.GetAsync($"http://127.0.0.1:{port}/pkg/hung.pkg");
+            await stuck.ReadEntered.WaitAsync(TimeSpan.FromSeconds(5));
+
+            server.Revoke("hung");
+            await WaitUntilAsync(() => server.ActiveRequestsFor("hung") == 0, TimeSpan.FromSeconds(5));
+            Assert.Equal(0, server.ActiveRequestsFor("hung"));
+
+            using var cleanResp = await _http.GetAsync($"http://127.0.0.1:{port}/pkg/clean.pkg");
+            Assert.Equal(HttpStatusCode.OK, cleanResp.StatusCode);
+            byte[] cleanBody = await cleanResp.Content.ReadAsByteArrayAsync();
+            Assert.Equal(cleanPayload, cleanBody);
+            await stuck.PoisonWritten.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            stuck.Release();
+            if (hungTask != null)
+            {
+                try { using var _ = await hungTask; } catch { }
+            }
             server.Dispose();
         }
     }
