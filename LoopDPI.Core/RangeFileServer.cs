@@ -885,7 +885,7 @@ public sealed class RangeFileServer : IDisposable
 
     private static FileStream OpenFileAt(string path, long start)
     {
-        var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4 * 1024 * 1024, FileOptions.SequentialScan);
+        var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 0, FileOptions.SequentialScan);
         fs.Seek(start, SeekOrigin.Begin);
         return fs;
     }
@@ -1234,6 +1234,7 @@ public sealed class RangeFileServer : IDisposable
             {
                 using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 idStats.AddActiveRequest(reqCts);
+                Stream? fs = null;
                 try
                 {
                     if (_revoked.ContainsKey(id))
@@ -1249,7 +1250,6 @@ public sealed class RangeFileServer : IDisposable
                         return;
                     }
 
-                    Stream fs;
                     try
                     {
                         fs = src != null ? src.OpenAt(start) : OpenFileAt(path!, start);
@@ -1398,6 +1398,7 @@ public sealed class RangeFileServer : IDisposable
                 }
                 finally
                 {
+                    fs = null;
                     idStats.RemoveActiveRequest(reqCts);
                 }
             }
@@ -1428,6 +1429,8 @@ public sealed class RangeFileServer : IDisposable
                     idStats.CompleteInFlight(inFlight, committedEnd);
                 }
                 Interlocked.Decrement(ref idStats.Active);
+                src = null;
+                path = null;
             }
             // Never keep a framed HTTP/1.1 socket alive after a short EOF or mid-body error.
             if (!bodyComplete)
@@ -1643,5 +1646,7 @@ public sealed class RangeFileServer : IDisposable
         _listener.Stop();
         foreach (var state in _paused.Values)
             state.Wake();
+        _sources.Clear();
+        _pieces.Clear();
     }
 }

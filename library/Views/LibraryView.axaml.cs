@@ -4109,6 +4109,9 @@ public partial class LibraryView : UserControl
             }
         }
 
+        bool leaseInstalled = false;
+        bool leaseHandedOff = false;
+        bool escapedWithException = false;
         try
         {
             ArchiveSourceLease? archiveLease = null;
@@ -4294,6 +4297,7 @@ public partial class LibraryView : UserControl
                         _pendingReleaseLeaseIds.Remove(id);
                         _activeArchiveLeases.TryGetValue(id, out oldLease);
                         _activeArchiveLeases[id] = archiveLease;
+                        leaseInstalled = true;
                         _catalogArchiveSources.Remove(id, out oldLazy);
                         _server!.RegisterSource(id, archiveLease.Source);
                     }
@@ -4526,6 +4530,7 @@ public partial class LibraryView : UserControl
                         };
                         _ps4Sessions[item] = session4;
                         _activeIds[item] = id;
+                        leaseHandedOff = true;
                         _activeIdle[item] = 0;
                         _activeSince[item] = DateTime.UtcNow;
                         if (inFlight.PauseRequested && item.IsPaused)
@@ -4590,6 +4595,7 @@ public partial class LibraryView : UserControl
                 if (!cancelled5 && ok)
                 {
                     _activeIds[item] = id;
+                    leaseHandedOff = true;
                     _activeIdle[item] = 0;
                     _activeSince[item] = DateTime.UtcNow;
                 }
@@ -4619,12 +4625,19 @@ public partial class LibraryView : UserControl
             });
             _ = WatchInstallResultAsync(item, baselineRc);
         }
+        catch
+        {
+            escapedWithException = true;
+            throw;
+        }
         finally
         {
             lock (_runLock)
             {
                 RemoveInFlightPushLocked(item, inFlight);
             }
+            if (escapedWithException && leaseInstalled && !leaseHandedOff)
+                ReleaseArchiveLease(id, force: true);
         }
     }
 

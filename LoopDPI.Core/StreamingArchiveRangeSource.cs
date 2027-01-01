@@ -92,6 +92,8 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
     private long _workerProgressBytes;
     private bool _disposed;
     private int _reopenCount;
+    private readonly ArchiveIdleMemoryReclaimer _reclaimer;
+    private bool _reclaimerAcquired;
 
     private TaskCompletionSource<bool> _dataSignal = NewSignal();
     private TaskCompletionSource<bool> _spaceSignal = NewSignal();
@@ -114,6 +116,27 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
         int ringCapacityBytes = DefaultRingCapacity,
         long maxForwardSkipBytes = DefaultMaxForwardSkipBytes,
         long? singleReaderForwardSkipBytes = null)
+        : this(
+            entry,
+            uncompressedLength,
+            password,
+            prefixCapacityBytes,
+            ringCapacityBytes,
+            maxForwardSkipBytes,
+            singleReaderForwardSkipBytes,
+            reclaimer: null)
+    {
+    }
+
+    internal StreamingArchiveRangeSource(
+        ArchiveEntryRef entry,
+        long uncompressedLength,
+        string? password,
+        int prefixCapacityBytes,
+        int ringCapacityBytes,
+        long maxForwardSkipBytes,
+        long? singleReaderForwardSkipBytes,
+        ArchiveIdleMemoryReclaimer? reclaimer)
     {
         _entry = entry ?? throw new ArgumentNullException(nameof(entry));
         if (uncompressedLength < 0)
@@ -136,6 +159,7 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
             ?? Math.Max(maxForwardSkipBytes, DefaultSingleReaderForwardSkipBytes);
         _ringStart = _prefixCapacity;
         _isMultiVolume = entry.VolumePaths.Count > 1;
+        _reclaimer = reclaimer ?? ArchiveIdleMemoryReclaimer.Default;
     }
 
     public long Length => _length;
@@ -319,6 +343,11 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
         if (_started || _disposed)
             return;
         _started = true;
+        if (!_reclaimerAcquired)
+        {
+            _reclaimer.Acquire();
+            _reclaimerAcquired = true;
+        }
         _eof = false;
         _error = null;
         long gen = ++_workerGen;
@@ -881,6 +910,7 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
         Task? worker;
         Task? reopen;
         CancellationTokenSource? workerCts;
+        bool releaseReclaimer = false;
         lock (_sync)
         {
             if (_disposed)
@@ -919,9 +949,20 @@ public sealed class StreamingArchiveRangeSource : IRangeSource, IDisposable
             _disposeCtsDisposed = true;
             try { _disposeCts.Dispose(); } catch { }
             _prefixBlocks.Clear();
+            _prefixBlocks.TrimExcess();
             _ring = null;
+            _workerTask = null;
+            _reopenTask = null;
+            _error = null;
+            _recoveringError = null;
+            EntryStreamFilter = null;
             _activeReaders.Clear();
+            releaseReclaimer = _reclaimerAcquired;
+            _reclaimerAcquired = false;
         }
+
+        if (releaseReclaimer)
+            _reclaimer.Release();
     }
 
     private sealed class StreamingReaderStream : Stream

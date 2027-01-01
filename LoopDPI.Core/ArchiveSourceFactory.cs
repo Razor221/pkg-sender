@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 
 namespace LoopDPI.Core;
 
@@ -11,8 +12,8 @@ public enum ArchiveServeMode
 
 public sealed class ArchiveSourceLease : IDisposable
 {
-    private readonly IDisposable? _owned;
-    private bool _disposed;
+    private IDisposable? _owned;
+    private int _disposed;
 
     public IRangeSource Source { get; }
     public ArchiveServeMode Mode { get; }
@@ -30,10 +31,10 @@ public sealed class ArchiveSourceLease : IDisposable
 
     public void Dispose()
     {
-        if (!_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _disposed = true;
-            _owned?.Dispose();
+            IDisposable? owned = Interlocked.Exchange(ref _owned, null);
+            owned?.Dispose();
         }
     }
 }

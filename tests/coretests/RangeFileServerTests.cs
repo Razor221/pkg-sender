@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -1031,6 +1032,221 @@ public class RangeFileServerTests : IDisposable
                 try { using var _ = await hungTask; } catch { }
             }
             server.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task PlainFile_OpenFileAt_1MiBCopyBuffer_AvoidsPerRequestFileStreamLohChurn_AndSupportsTrickleResume()
+    {
+        const int copyBufSize = 1024 * 1024;
+        const int rangeLen = 1536 * 1024;
+        const int requestCount = 32;
+        const long maxAllowedAllocated = 16L * 1024 * 1024;
+
+        byte[] payload = new byte[2 * 1024 * 1024];
+        new Random(202701).NextBytes(payload);
+        string pkgPath = Path.Combine(_dir, "plain_loh_regression.pkg");
+        await File.WriteAllBytesAsync(pkgPath, payload);
+
+        int[] offsets = { 0, 128 * 1024, 256 * 1024, 384 * 1024, 512 * 1024 };
+        var clientBuf = new byte[64 * 1024];
+
+        int port = AllocPort();
+        using var server = new RangeFileServer(new Dictionary<string, string> { ["plain"] = pkgPath }, port)
+        {
+            CopyBufferSize = copyBufSize,
+            PauseTrickleInterval = TimeSpan.FromMilliseconds(40),
+            WriteTimeout = TimeSpan.FromMilliseconds(250),
+        };
+        server.Start();
+        try
+        {
+            async Task RunRangeGetAsync(int index)
+            {
+                int start = offsets[index % offsets.Length];
+                int end = start + rangeLen - 1;
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/pkg/plain.pkg");
+                req.Headers.Range = new RangeHeaderValue(start, end);
+                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+                Assert.Equal(HttpStatusCode.PartialContent, resp.StatusCode);
+                Assert.Equal(rangeLen, resp.Content.Headers.ContentLength);
+
+                using var stream = await resp.Content.ReadAsStreamAsync();
+                int totalRead = 0;
+                while (true)
+                {
+                    int n = await stream.ReadAsync(clientBuf.AsMemory(0, clientBuf.Length));
+                    if (n == 0)
+                        break;
+                    Assert.True(
+                        clientBuf.AsSpan(0, n).SequenceEqual(payload.AsSpan(start + totalRead, n)),
+                        $"Byte mismatch on req={index} offset={start + totalRead}");
+                    totalRead += n;
+                }
+                Assert.Equal(rangeLen, totalRead);
+            }
+
+            await RunRangeGetAsync(0);
+            await RunRangeGetAsync(1);
+            await WaitUntilAsync(() => server.ActiveRequestsFor("plain") == 0, TimeSpan.FromSeconds(2));
+
+            long minAllocated = long.MaxValue;
+            int attemptUsed = 0;
+            for (int attempt = 1; attempt <= 3; attempt++)
+            {
+                attemptUsed = attempt;
+                long before = GC.GetTotalAllocatedBytes(precise: true);
+                for (int i = 0; i < requestCount; i++)
+                    await RunRangeGetAsync(i);
+                long allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
+                if (allocated < minAllocated)
+                    minAllocated = allocated;
+
+                await WaitUntilAsync(() => server.ActiveRequestsFor("plain") == 0, TimeSpan.FromSeconds(2));
+                if (minAllocated < maxAllowedAllocated)
+                    break;
+                if (attempt < 3)
+                    await Task.Delay(100);
+            }
+
+            _output.WriteLine(
+                $"PlainFile OpenFileAt 1 MiB test: minAllocated={minAllocated:N0} bytes ({minAllocated / (1024.0 * 1024.0):F2} MiB) over {requestCount} x 1.5 MiB Range GETs (attempt {attemptUsed})");
+            Assert.True(
+                minAllocated < maxAllowedAllocated,
+                $"Expected < {maxAllowedAllocated:N0} bytes allocated across {requestCount} plain Range GETs, got {minAllocated:N0} bytes.");
+
+            // Verify 1-byte Trickle pause/resume on unbuffered OpenFileAt FileStream at non-zero seek offset.
+            server.PauseStream("plain", StreamPauseMode.Trickle);
+            const int trickleStart = 4096;
+            const int trickleLen = 128 * 1024;
+            using var tReq = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/pkg/plain.pkg");
+            tReq.Headers.Range = new RangeHeaderValue(trickleStart, trickleStart + trickleLen - 1);
+            using var tResp = await _http.SendAsync(tReq, HttpCompletionOption.ResponseHeadersRead);
+            Assert.Equal(HttpStatusCode.PartialContent, tResp.StatusCode);
+            Assert.Equal(trickleLen, tResp.Content.Headers.ContentLength);
+
+            using var tStream = await tResp.Content.ReadAsStreamAsync();
+            var received = new MemoryStream(trickleLen);
+            while (received.Length < 4)
+            {
+                int n = await tStream.ReadAsync(clientBuf.AsMemory(0, clientBuf.Length));
+                Assert.True(n > 0, "Stream closed unexpectedly during Trickle pause.");
+                received.Write(clientBuf, 0, n);
+            }
+            Assert.Equal(1, server.ActiveRequestsFor("plain"));
+
+            server.ResumeStream("plain");
+            while (true)
+            {
+                int n = await tStream.ReadAsync(clientBuf.AsMemory(0, clientBuf.Length));
+                if (n == 0)
+                    break;
+                received.Write(clientBuf, 0, n);
+            }
+            Assert.Equal(trickleLen, received.Length);
+            Assert.Equal(payload.AsSpan(trickleStart, trickleLen).ToArray(), received.ToArray());
+            await WaitUntilAsync(() => server.ActiveRequestsFor("plain") == 0, TimeSpan.FromSeconds(2));
+        }
+        finally
+        {
+            server.Dispose();
+            try { File.Delete(pkgPath); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task StoreZipRangeSource_1MiBCopyBuffer_AvoidsPerRequestFileStreamLohChurn()
+    {
+        const int copyBufSize = 1024 * 1024;
+        const int rangeLen = 1536 * 1024;
+        const int requestCount = 32;
+        const long maxAllowedAllocated = 16L * 1024 * 1024;
+
+        byte[] payload = new byte[2 * 1024 * 1024];
+        new Random(202702).NextBytes(payload);
+        string zipPath = Path.Combine(_dir, "store_loh_regression.zip");
+        using (var zipFs = File.Create(zipPath))
+        using (var zip = new ZipArchive(zipFs, ZipArchiveMode.Create))
+        {
+            var entry = zip.CreateEntry("game.pkg", CompressionLevel.NoCompression);
+            using var entryStream = entry.Open();
+            entryStream.Write(payload, 0, payload.Length);
+        }
+
+        Assert.True(StoreZipRangeSource.TryCreate(zipPath, "game.pkg", out var store));
+        Assert.NotNull(store);
+        Assert.Equal(payload.Length, store!.Length);
+
+        int[] offsets = { 0, 128 * 1024, 256 * 1024, 384 * 1024, 512 * 1024 };
+        var clientBuf = new byte[64 * 1024];
+
+        int port = AllocPort();
+        using var server = new RangeFileServer(new Dictionary<string, string>(), port)
+        {
+            CopyBufferSize = copyBufSize,
+        };
+        server.RegisterSource("storezip", store!);
+        server.Start();
+        try
+        {
+            async Task RunRangeGetAsync(int index)
+            {
+                int start = offsets[index % offsets.Length];
+                int end = start + rangeLen - 1;
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/pkg/storezip.pkg");
+                req.Headers.Range = new RangeHeaderValue(start, end);
+                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+                Assert.Equal(HttpStatusCode.PartialContent, resp.StatusCode);
+                Assert.Equal(rangeLen, resp.Content.Headers.ContentLength);
+
+                using var stream = await resp.Content.ReadAsStreamAsync();
+                int totalRead = 0;
+                while (true)
+                {
+                    int n = await stream.ReadAsync(clientBuf.AsMemory(0, clientBuf.Length));
+                    if (n == 0)
+                        break;
+                    Assert.True(
+                        clientBuf.AsSpan(0, n).SequenceEqual(payload.AsSpan(start + totalRead, n)),
+                        $"Byte mismatch on req={index} offset={start + totalRead}");
+                    totalRead += n;
+                }
+                Assert.Equal(rangeLen, totalRead);
+            }
+
+            await RunRangeGetAsync(0);
+            await RunRangeGetAsync(1);
+            await WaitUntilAsync(() => server.ActiveRequestsFor("storezip") == 0, TimeSpan.FromSeconds(2));
+
+            long minAllocated = long.MaxValue;
+            int attemptUsed = 0;
+            for (int attempt = 1; attempt <= 3; attempt++)
+            {
+                attemptUsed = attempt;
+                long before = GC.GetTotalAllocatedBytes(precise: true);
+                for (int i = 0; i < requestCount; i++)
+                    await RunRangeGetAsync(i);
+                long allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
+                if (allocated < minAllocated)
+                    minAllocated = allocated;
+
+                await WaitUntilAsync(() => server.ActiveRequestsFor("storezip") == 0, TimeSpan.FromSeconds(2));
+                if (minAllocated < maxAllowedAllocated)
+                    break;
+                if (attempt < 3)
+                    await Task.Delay(100);
+            }
+
+            _output.WriteLine(
+                $"StoreZipRangeSource 1 MiB test: minAllocated={minAllocated:N0} bytes ({minAllocated / (1024.0 * 1024.0):F2} MiB) over {requestCount} x 1.5 MiB Range GETs (attempt {attemptUsed})");
+            Assert.True(
+                minAllocated < maxAllowedAllocated,
+                $"Expected < {maxAllowedAllocated:N0} bytes allocated across {requestCount} Store ZIP Range GETs, got {minAllocated:N0} bytes.");
+        }
+        finally
+        {
+            server.Dispose();
+            try { File.Delete(zipPath); } catch { }
         }
     }
 }

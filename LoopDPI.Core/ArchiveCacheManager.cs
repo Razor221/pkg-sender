@@ -97,7 +97,7 @@ public sealed class CachedArchiveRangeSource : IRangeSource
                 try
                 {
                     _fs = new FileStream(slot.TempFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
-                        256 * 1024, FileOptions.SequentialScan);
+                        0, FileOptions.SequentialScan);
                 }
                 catch (FileNotFoundException) when (Volatile.Read(ref slot.Error) is Exception err)
                 {

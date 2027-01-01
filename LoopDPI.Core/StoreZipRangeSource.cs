@@ -40,7 +40,7 @@ public sealed class StoreZipRangeSource : IRangeSource
             throw new ArgumentOutOfRangeException(nameof(offset));
 
         var fs = new FileStream(_zipPath, FileMode.Open, FileAccess.Read, FileShare.Read,
-            1024 * 1024, FileOptions.SequentialScan);
+            0, FileOptions.SequentialScan);
         try
         {
             var sub = new BoundedSubStream(fs, _dataOffset, _length, leaveOpen: false)
