@@ -337,7 +337,7 @@
             <CheckBox Grid.Column="1" Name="CompactBox" Content="Compact" Margin="8,0,8,0"
                       FontSize="11" Foreground="#A1A1AA" VerticalAlignment="Center"
                       ToolTip.Tip="Hide the games library — show only the send queue"/>
-            <CheckBox Grid.Column="2" Content="PS4 console" IsChecked="{Binding SequentialMode, Mode=TwoWay}"
+            <CheckBox Grid.Column="2" Content="PS4 Console" IsChecked="{Binding SequentialMode, Mode=TwoWay}"
                       FontSize="11" Foreground="#A1A1AA" VerticalAlignment="Center"
                       ToolTip.Tip="Tick when the target is a PS4: games install strictly one-by-one (PS5 queues natively)"/>
           </Grid>

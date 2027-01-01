@@ -477,6 +477,8 @@ public partial class LibraryView : UserControl
     private bool _liveBusy;
     private bool _detecting;
     private bool _sendingReceiver;
+    private Ps4ConsoleSelectionState _ps4Selection = Ps4ConsoleSelectionState.Initial;
+    private bool _applyingPs4AutoSelect;
     // Search debounce: typing restarts this; only the last term filters.
     private readonly Avalonia.Threading.DispatcherTimer _searchTimer = new();
     private const int SearchDebounceMs = 1500;
@@ -540,7 +542,11 @@ public partial class LibraryView : UserControl
                 _searchTimer.Start();
             }
             else if (e.PropertyName == nameof(LibraryViewModel.SequentialMode))
+            {
+                if (!_applyingPs4AutoSelect)
+                    _ps4Selection = Ps4ConsoleSelection.RecordManualToggle(_ps4Selection, _m.PsIp, _m.SequentialMode);
                 RefreshReorderFlags();
+            }
         };
         this.FindControl<Button>("BtnAddFolder").Click += async (_, _) => await AddFolderAsync("Add a folder to scan for games");
         // Drag & drop: files/folders dropped anywhere on the window are
@@ -877,10 +883,16 @@ public partial class LibraryView : UserControl
             string saved = (_m.PsIp ?? "").Trim();
             if (!forceScan && !string.IsNullOrEmpty(saved))
             {
-                var (savedOk, _, _) = await LoopDPI.Core.NetDiscovery.ProbeConsoleAsync(saved);
+                var (savedOk, savedBusy, savedMode) = await LoopDPI.Core.NetDiscovery.ProbeConsoleAsync(saved);
                 if (savedOk)
                 {
-                    Post(() => _m.Status = $"Connected to {saved} — pick games and press Send PKG.");
+                    var savedKind = Ps4ConsoleSelection.ClassifyConsoleProbe(savedOk, savedBusy, savedMode);
+                    Post(() =>
+                    {
+                        if (string.Equals((_m.PsIp ?? "").Trim(), saved, StringComparison.OrdinalIgnoreCase))
+                            ApplyDetectedConsole(saved, savedKind);
+                        _m.Status = $"Connected to {saved} — pick games and press Send PKG.";
+                    });
                     return;
                 }
             }
@@ -891,9 +903,16 @@ public partial class LibraryView : UserControl
                 p => ((System.IProgress<string>)prog).Report(p));
             var verified = found.Where(c => c.Source is "beacon" or "sweep"
                 || c.Source.StartsWith("ps4-", StringComparison.Ordinal)).ToList();
-            if (verified.Any(c => c.Ip == saved))
+            var existing = verified.FirstOrDefault(c => string.Equals(c.Ip, saved, StringComparison.OrdinalIgnoreCase));
+            if (existing != null)
             {
-                Post(() => _m.Status = $"Connected to {saved} — pick games and press Send PKG.");
+                var existingKind = Ps4ConsoleSelection.ClassifyDiscovered(existing);
+                Post(() =>
+                {
+                    if (string.Equals((_m.PsIp ?? "").Trim(), saved, StringComparison.OrdinalIgnoreCase))
+                        ApplyDetectedConsole(saved, existingKind);
+                    _m.Status = $"Connected to {saved} — pick games and press Send PKG.";
+                });
                 return;
             }
             if (verified.Count == 0)
@@ -926,9 +945,28 @@ public partial class LibraryView : UserControl
         }
     }
 
+    private void ApplyDetectedConsole(string? ip, DetectedConsoleKind kind)
+    {
+        var next = Ps4ConsoleSelection.Resolve(_ps4Selection, ip, kind);
+        _ps4Selection = next;
+        if (_m.SequentialMode == next.IsPs4Selected)
+            return;
+
+        _applyingPs4AutoSelect = true;
+        try
+        {
+            _m.SequentialMode = next.IsPs4Selected;
+        }
+        finally
+        {
+            _applyingPs4AutoSelect = false;
+        }
+    }
+
     private void ApplyConsole(LoopDPI.Core.ConsoleFound c)
     {
         _m.PsIp = c.Ip;
+        ApplyDetectedConsole(c.Ip, Ps4ConsoleSelection.ClassifyDiscovered(c));
         string? pc = LoopDPI.Core.NetDiscovery.BestPcIpFor(_nets, c.Ip);
         if (!string.IsNullOrEmpty(pc))
             _m.PcIp = pc;
@@ -993,8 +1031,12 @@ public partial class LibraryView : UserControl
                 // fine; detect it so the dot isn't red while pushes work.
                 ps4mode = await LoopDPI.Core.Ps4Installer.DetectAsync(ps);
             }
+            var detectedKind = Ps4ConsoleSelection.ClassifyLiveProbe(apiOk, busy, ps4mode);
             Post(() =>
             {
+                if (!string.Equals((_m.PsIp ?? "").Trim(), ps, StringComparison.OrdinalIgnoreCase))
+                    return;
+                ApplyDetectedConsole(ps, detectedKind);
                 if (!apiOk && ps4mode == "offline")
                 {
                     _m.TestResult = "● Not connected";
@@ -2762,7 +2804,13 @@ public partial class LibraryView : UserControl
                 res = await ReceiverDeployer.SendAsync(ip, elf, s => Post(() => _m.Status = s));
                 if (res.Ok)
                 {
-                    Post(() => { _m.Status = res.Message + " Pick games and press Send PKG."; ShowDot(true); });
+                    Post(() =>
+                    {
+                        if (string.Equals((_m.PsIp ?? "").Trim(), ip, StringComparison.OrdinalIgnoreCase))
+                            ApplyDetectedConsole(ip, DetectedConsoleKind.Ps5);
+                        _m.Status = res.Message + " Pick games and press Send PKG.";
+                        ShowDot(true);
+                    });
                     await LiveProbeAsync();
                     return;
                 }
@@ -2794,6 +2842,7 @@ public partial class LibraryView : UserControl
             }
 
             bool sent = false;
+            string sentIp = "";
             foreach (var cand in candidates)
             {
                 string candIp = cand.Ip;
@@ -2808,6 +2857,7 @@ public partial class LibraryView : UserControl
                 if (res.Ok)
                 {
                     sent = true;
+                    sentIp = candIp;
                     break;
                 }
             }
@@ -2821,7 +2871,13 @@ public partial class LibraryView : UserControl
                 return;
             }
             ReceiverDeployResult final = res!;
-            Post(() => { _m.Status = final.Message + " Pick games and press Send PKG."; ShowDot(true); });
+            Post(() =>
+            {
+                if (sentIp.Length > 0 && string.Equals((_m.PsIp ?? "").Trim(), sentIp, StringComparison.OrdinalIgnoreCase))
+                    ApplyDetectedConsole(sentIp, DetectedConsoleKind.Ps5);
+                _m.Status = final.Message + " Pick games and press Send PKG.";
+                ShowDot(true);
+            });
             await LiveProbeAsync();
         }
         catch (Exception ex)

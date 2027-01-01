@@ -337,6 +337,11 @@ public static class NetDiscovery
                             results[ip] = new ConsoleFound(ip, busy, "sweep");
                             return;
                         }
+                        if (open12800 && await Ps4Installer.IsRpiOnlineAsync(ip).ConfigureAwait(false))
+                        {
+                            results[ip] = new ConsoleFound(ip, null, "ps4-rpi");
+                            return;
+                        }
                         // PS4 GoldHEN doesn't answer the PS5 /api probe; it
                         // serves /status on 9090. Verify that exact payload
                         // before treating the host as a console (a random
