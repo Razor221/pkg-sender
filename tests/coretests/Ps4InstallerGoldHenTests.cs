@@ -129,12 +129,15 @@ public class Ps4InstallerGoldHenTests
         private readonly Socket _listener;
         private readonly CancellationTokenSource _cts = new();
         private readonly Task _loopTask;
+        private readonly TaskCompletionSource _payloadReceivedTcs =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _connectCount;
         private byte[] _lastPayload = Array.Empty<byte>();
 
         public int Port { get; }
         public int ConnectCount => Volatile.Read(ref _connectCount);
         public byte[] LastPayload => Volatile.Read(ref _lastPayload);
+        public Task PayloadReceived => _payloadReceivedTcs.Task;
 
         public MockBinLoaderServer(Func<byte[], CancellationToken, Task>? onPayloadReceived = null)
         {
@@ -174,6 +177,7 @@ public class Ps4InstallerGoldHenTests
                 }
 
                 Volatile.Write(ref _lastPayload, received);
+                _payloadReceivedTcs.TrySetResult();
                 if (onPayloadReceived != null)
                 {
                     try
@@ -224,6 +228,7 @@ public class Ps4InstallerGoldHenTests
         int cbPort = await waitingTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.InRange(cbPort, 1, 65535);
 
+        await mockBinLoader.PayloadReceived.WaitAsync(TimeSpan.FromSeconds(5));
         var (ipBytes, patchedPort) = ReadPatchedEndpoint(mockBinLoader.LastPayload);
         Assert.Equal(IPAddress.Loopback.GetAddressBytes(), ipBytes);
         Assert.Equal(cbPort, patchedPort);
@@ -335,6 +340,7 @@ public class Ps4InstallerGoldHenTests
 
         Assert.False(ok);
         Assert.Contains("did not call back", reply, StringComparison.OrdinalIgnoreCase);
+        await mockBinLoader.PayloadReceived.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(1, Volatile.Read(ref attemptCount));
         Assert.Equal(1, mockBinLoader.ConnectCount);
         Assert.InRange(cbPort, 1, 65535);

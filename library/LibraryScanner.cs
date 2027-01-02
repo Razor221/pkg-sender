@@ -41,6 +41,7 @@ public static class LibraryScanner
         OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
 
     private const int CacheVersion = 10; // bump when parsing changes (icons/formats/LIH/archives/headers)
+    private static readonly object CacheWriteLock = new();
 
     public static List<string> LoadRoots()
     {
@@ -63,9 +64,12 @@ public static class LibraryScanner
     {
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(CachePath)!);
-            var (games, archives) = LoadCache();
-            WriteCacheStreaming(CachePath, new CacheFile(roots, games, CacheVersion, archives));
+            lock (CacheWriteLock)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(CachePath)!);
+                var (games, archives) = LoadCache();
+                WriteCacheStreaming(CachePath, new CacheFile(roots, games, CacheVersion, archives));
+            }
         }
         catch
         {
@@ -482,100 +486,107 @@ public static class LibraryScanner
 
     private static void WriteCacheStreaming(string path, CacheFile c)
     {
-        string tmpPath = path + ".tmp";
-        try
+        lock (CacheWriteLock)
         {
-            using (var fs = File.Create(tmpPath))
+            string tmpPath = $"{path}.{Guid.NewGuid():N}.tmp";
+            bool moved = false;
+            try
             {
-                var bw = new NonPooledStreamBufferWriter(fs);
-                using var w = new Utf8JsonWriter(bw, new JsonWriterOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
-
-                w.WriteStartObject();
-                w.WritePropertyName("Roots"u8);
-                w.WriteStartArray();
-                foreach (var r in c.Roots)
-                    w.WriteStringValue(r);
-                w.WriteEndArray();
-
-                w.WritePropertyName("Games"u8);
-                w.WriteStartObject();
-                foreach (var (k, g) in c.Games)
+                using (var fs = File.Create(tmpPath))
                 {
-                    w.WritePropertyName(k);
+                    var bw = new NonPooledStreamBufferWriter(fs);
+                    using var w = new Utf8JsonWriter(bw, new JsonWriterOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+
                     w.WriteStartObject();
-                    w.WriteNumber("Size"u8, g.Size);
-                    w.WriteNumber("Mtime"u8, g.Mtime);
-                    w.WriteString("Title"u8, g.Title);
-                    w.WriteString("ContentId"u8, g.ContentId);
-                    w.WriteString("TitleId"u8, g.TitleId);
-                    w.WriteString("Platform"u8, g.Platform);
-                    w.WriteString("Description"u8, g.Description);
-                    w.WriteString("IconB64"u8, g.IconB64);
-                    w.WriteString("Format"u8, g.Format);
-                    w.WriteBoolean("IsFolder"u8, g.IsFolder);
-                    w.WriteString("Version"u8, g.Version);
-                    w.WriteString("ContentType"u8, g.ContentType);
-                    w.WriteBoolean("IsDlc"u8, g.IsDlc);
-                    if (g.ArchivePath != null) w.WriteString("ArchivePath"u8, g.ArchivePath); else w.WriteNull("ArchivePath"u8);
-                    if (g.ArchiveEntryKey != null) w.WriteString("ArchiveEntryKey"u8, g.ArchiveEntryKey); else w.WriteNull("ArchiveEntryKey"u8);
-                    if (g.ArchiveFormat != null) w.WriteString("ArchiveFormat"u8, g.ArchiveFormat); else w.WriteNull("ArchiveFormat"u8);
-                    w.WriteBoolean("IsArchiveCompressed"u8, g.IsArchiveCompressed);
-                    w.WriteBoolean("IsEncrypted"u8, g.IsEncrypted);
-                    w.WriteBoolean("PasswordRequired"u8, g.PasswordRequired);
-                    w.WriteBoolean("IsSolidDeferred"u8, g.IsSolidDeferred);
-                    if (g.Digest != null) w.WriteString("Digest"u8, g.Digest); else w.WriteNull("Digest"u8);
-                    w.WriteEndObject();
-                    w.Flush();
-                    bw.FlushToStream();
-                }
-                w.WriteEndObject();
+                    w.WritePropertyName("Roots"u8);
+                    w.WriteStartArray();
+                    foreach (var r in c.Roots)
+                        w.WriteStringValue(r);
+                    w.WriteEndArray();
 
-                w.WriteNumber("Version"u8, c.Version);
-                w.WritePropertyName("Archives"u8);
-                if (c.Archives == null)
-                {
-                    w.WriteNullValue();
-                }
-                else
-                {
+                    w.WritePropertyName("Games"u8);
                     w.WriteStartObject();
-                    foreach (var (k, a) in c.Archives)
+                    foreach (var (k, g) in c.Games)
                     {
                         w.WritePropertyName(k);
                         w.WriteStartObject();
-                        w.WriteNumber("CombinedSize"u8, a.CombinedSize);
-                        w.WriteNumber("CombinedMtime"u8, a.CombinedMtime);
-                        w.WriteNumber("VolumeCount"u8, a.VolumeCount);
-                        w.WriteBoolean("PasswordRequired"u8, a.PasswordRequired);
-                        w.WritePropertyName("EntryKeys"u8);
-                        w.WriteStartArray();
-                        foreach (var ek in a.EntryKeys)
-                            w.WriteStringValue(ek);
-                        w.WriteEndArray();
+                        w.WriteNumber("Size"u8, g.Size);
+                        w.WriteNumber("Mtime"u8, g.Mtime);
+                        w.WriteString("Title"u8, g.Title);
+                        w.WriteString("ContentId"u8, g.ContentId);
+                        w.WriteString("TitleId"u8, g.TitleId);
+                        w.WriteString("Platform"u8, g.Platform);
+                        w.WriteString("Description"u8, g.Description);
+                        w.WriteString("IconB64"u8, g.IconB64);
+                        w.WriteString("Format"u8, g.Format);
+                        w.WriteBoolean("IsFolder"u8, g.IsFolder);
+                        w.WriteString("Version"u8, g.Version);
+                        w.WriteString("ContentType"u8, g.ContentType);
+                        w.WriteBoolean("IsDlc"u8, g.IsDlc);
+                        if (g.ArchivePath != null) w.WriteString("ArchivePath"u8, g.ArchivePath); else w.WriteNull("ArchivePath"u8);
+                        if (g.ArchiveEntryKey != null) w.WriteString("ArchiveEntryKey"u8, g.ArchiveEntryKey); else w.WriteNull("ArchiveEntryKey"u8);
+                        if (g.ArchiveFormat != null) w.WriteString("ArchiveFormat"u8, g.ArchiveFormat); else w.WriteNull("ArchiveFormat"u8);
+                        w.WriteBoolean("IsArchiveCompressed"u8, g.IsArchiveCompressed);
+                        w.WriteBoolean("IsEncrypted"u8, g.IsEncrypted);
+                        w.WriteBoolean("PasswordRequired"u8, g.PasswordRequired);
+                        w.WriteBoolean("IsSolidDeferred"u8, g.IsSolidDeferred);
+                        if (g.Digest != null) w.WriteString("Digest"u8, g.Digest); else w.WriteNull("Digest"u8);
                         w.WriteEndObject();
                         w.Flush();
                         bw.FlushToStream();
                     }
                     w.WriteEndObject();
-                }
-                w.WriteEndObject();
-                w.Flush();
-                bw.FlushToStream();
-            }
 
-            File.Move(tmpPath, path, overwrite: true);
-        }
-        catch
-        {
-            try
-            {
-                if (File.Exists(tmpPath))
-                    File.Delete(tmpPath);
+                    w.WriteNumber("Version"u8, c.Version);
+                    w.WritePropertyName("Archives"u8);
+                    if (c.Archives == null)
+                    {
+                        w.WriteNullValue();
+                    }
+                    else
+                    {
+                        w.WriteStartObject();
+                        foreach (var (k, a) in c.Archives)
+                        {
+                            w.WritePropertyName(k);
+                            w.WriteStartObject();
+                            w.WriteNumber("CombinedSize"u8, a.CombinedSize);
+                            w.WriteNumber("CombinedMtime"u8, a.CombinedMtime);
+                            w.WriteNumber("VolumeCount"u8, a.VolumeCount);
+                            w.WriteBoolean("PasswordRequired"u8, a.PasswordRequired);
+                            w.WritePropertyName("EntryKeys"u8);
+                            w.WriteStartArray();
+                            foreach (var ek in a.EntryKeys)
+                                w.WriteStringValue(ek);
+                            w.WriteEndArray();
+                            w.WriteEndObject();
+                            w.Flush();
+                            bw.FlushToStream();
+                        }
+                        w.WriteEndObject();
+                    }
+                    w.WriteEndObject();
+                    w.Flush();
+                    bw.FlushToStream();
+                }
+
+                File.Move(tmpPath, path, overwrite: true);
+                moved = true;
             }
-            catch
+            finally
             {
+                if (!moved)
+                {
+                    try
+                    {
+                        if (File.Exists(tmpPath))
+                            File.Delete(tmpPath);
+                    }
+                    catch
+                    {
+                    }
+                }
             }
-            throw;
         }
     }
 
