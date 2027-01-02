@@ -17,3 +17,9 @@ PkgSender-Setup-*.exe
 # Python bytecode
 __pycache__/
 *.pyc
+
+# obsolete upstream workflows (keep .github/workflows/ trackable for fork workflows)
+.github/workflows/ios.yml
+.github/workflows/linux-deb.yml
+.github/workflows/linux-targz-appimage.yml
+.github/workflows/linux-tests.yml
