@@ -414,4 +414,307 @@ public sealed class ArchiveIdleMemoryReclaimerTests : IDisposable
         Assert.True(reclaimedBytes >= minReclaimed,
             $"Expected TotalCommittedBytes drop >= {minReclaimed:N0}, got {reclaimedBytes:N0} (before={committedBefore:N0}, after={committedAfter:N0}).");
     }
+
+    [Fact]
+    public async Task ScanScope_ZeroActiveWork_ReclaimsExactlyOnceAndDoesNotLoopWhileIdle()
+    {
+        int count = 0;
+        var fired = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var reclaimer = new ArchiveIdleMemoryReclaimer(
+            debounceDelay: TimeSpan.FromMilliseconds(100),
+            reclaimAction: () =>
+            {
+                Interlocked.Increment(ref count);
+                fired.TrySetResult(true);
+            });
+
+        using (reclaimer.BeginScanScope())
+        {
+            Assert.Equal(1, reclaimer.ActiveScanCount);
+            Assert.Equal(1, reclaimer.ActiveCount);
+            Assert.False(reclaimer.IsReclaimPending);
+
+            await Task.Delay(250);
+            Assert.Equal(0, Volatile.Read(ref count));
+        }
+
+        Assert.Equal(0, reclaimer.ActiveScanCount);
+        Assert.Equal(0, reclaimer.ActiveCount);
+        Assert.True(reclaimer.IsReclaimPending);
+
+        await fired.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, Volatile.Read(ref count));
+        Assert.False(reclaimer.IsReclaimPending);
+
+        await Task.Delay(350);
+        Assert.Equal(1, Volatile.Read(ref count));
+        Assert.False(reclaimer.IsReclaimPending);
+    }
+
+    [Fact]
+    public async Task ScanScope_BlockedByActiveArchiveLease_ReclaimsOnceAfterLeaseReleases()
+    {
+        int count = 0;
+        var fired = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var reclaimer = new ArchiveIdleMemoryReclaimer(
+            debounceDelay: TimeSpan.FromMilliseconds(100),
+            reclaimAction: () =>
+            {
+                Interlocked.Increment(ref count);
+                fired.TrySetResult(true);
+            });
+
+        reclaimer.Acquire();
+        using (reclaimer.BeginScanScope())
+        {
+            Assert.Equal(1, reclaimer.ActiveArchiveLeaseCount);
+            Assert.Equal(1, reclaimer.ActiveScanCount);
+            Assert.Equal(2, reclaimer.ActiveCount);
+        }
+
+        Assert.Equal(1, reclaimer.ActiveArchiveLeaseCount);
+        Assert.Equal(0, reclaimer.ActiveScanCount);
+        Assert.Equal(1, reclaimer.ActiveCount);
+        Assert.True(reclaimer.IsReclaimPending);
+
+        await Task.Delay(280);
+        Assert.Equal(0, Volatile.Read(ref count));
+
+        reclaimer.Release();
+        await fired.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, Volatile.Read(ref count));
+
+        await Task.Delay(300);
+        Assert.Equal(1, Volatile.Read(ref count));
+    }
+
+    [Fact]
+    public async Task ScanScope_BlockedByActiveTransfer_ReclaimsOnceAfterTransferCompletes_AndPlainTransferAloneDoesNotReclaim()
+    {
+        int count = 0;
+        var fired = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var reclaimer = new ArchiveIdleMemoryReclaimer(
+            debounceDelay: TimeSpan.FromMilliseconds(100),
+            reclaimAction: () =>
+            {
+                Interlocked.Increment(ref count);
+                fired.TrySetResult(true);
+            });
+
+        // Part A: plain transfer without prior scan or archive lease never forces reclaim.
+        using (reclaimer.BeginTransferScope())
+        {
+            Assert.Equal(1, reclaimer.ActiveTransferCount);
+            Assert.Equal(1, reclaimer.ActiveCount);
+        }
+        Assert.Equal(0, reclaimer.ActiveTransferCount);
+        Assert.False(reclaimer.IsReclaimPending);
+        await Task.Delay(280);
+        Assert.Equal(0, Volatile.Read(ref count));
+
+        // Part B: active transfer blocks completed scan until transfer finishes, then fires once.
+        using (var transfer = reclaimer.BeginTransferScope())
+        {
+            using (reclaimer.BeginScanScope())
+            {
+                Assert.Equal(1, reclaimer.ActiveTransferCount);
+                Assert.Equal(1, reclaimer.ActiveScanCount);
+            }
+            Assert.Equal(0, reclaimer.ActiveScanCount);
+            Assert.Equal(1, reclaimer.ActiveTransferCount);
+            Assert.True(reclaimer.IsReclaimPending);
+
+            await Task.Delay(280);
+            Assert.Equal(0, Volatile.Read(ref count));
+        }
+
+        await fired.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, Volatile.Read(ref count));
+        Assert.False(reclaimer.IsReclaimPending);
+
+        // Part C: subsequent plain transfer after reclaim already ran does not re-trigger reclaim.
+        using (reclaimer.BeginTransferScope()) { }
+        Assert.False(reclaimer.IsReclaimPending);
+        await Task.Delay(280);
+        Assert.Equal(1, Volatile.Read(ref count));
+    }
+
+    [Fact]
+    public async Task PendingReclaim_CancelledByNewScanOrTransferDuringDebounce_NeverFiresMidActivity()
+    {
+        int count = 0;
+        var fired = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var reclaimer = new ArchiveIdleMemoryReclaimer(
+            debounceDelay: TimeSpan.FromMilliseconds(250),
+            reclaimAction: () =>
+            {
+                Interlocked.Increment(ref count);
+                fired.TrySetResult(true);
+            });
+
+        // Subcase A: new scan during post-scan debounce cancels pending reclaim.
+        using (reclaimer.BeginScanScope()) { }
+        await Task.Delay(60);
+        using (reclaimer.BeginScanScope())
+        {
+            Assert.Equal(1, reclaimer.ActiveScanCount);
+            await Task.Delay(400);
+            Assert.Equal(0, Volatile.Read(ref count));
+        }
+
+        await fired.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, Volatile.Read(ref count));
+
+        // Subcase B: new transfer during post-scan debounce cancels pending reclaim, then fires deferred reclaim once idle.
+        count = 0;
+        var secondFired = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var reclaimer2 = new ArchiveIdleMemoryReclaimer(
+            debounceDelay: TimeSpan.FromMilliseconds(250),
+            reclaimAction: () =>
+            {
+                Interlocked.Increment(ref count);
+                secondFired.TrySetResult(true);
+            });
+
+        using (reclaimer2.BeginScanScope()) { }
+        await Task.Delay(60);
+        using (reclaimer2.BeginTransferScope())
+        {
+            Assert.Equal(1, reclaimer2.ActiveTransferCount);
+            await Task.Delay(400);
+            Assert.Equal(0, Volatile.Read(ref count));
+        }
+
+        await secondFired.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, Volatile.Read(ref count));
+
+        await Task.Delay(350);
+        Assert.Equal(1, Volatile.Read(ref count));
+    }
+
+    [Fact]
+    public async Task ScanScope_WhenScanThrowsOrIsCancelled_ReleasesCounterCleanly()
+    {
+        // Part A: exception thrown inside scan.
+        int exCount = 0;
+        var exFired = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (var reclaimer = new ArchiveIdleMemoryReclaimer(
+            debounceDelay: TimeSpan.FromMilliseconds(80),
+            reclaimAction: () =>
+            {
+                Interlocked.Increment(ref exCount);
+                exFired.TrySetResult(true);
+            }))
+        {
+            Assert.Throws<InvalidOperationException>((Action)(() =>
+            {
+                using var s = reclaimer.BeginScanScope();
+                Assert.Equal(1, reclaimer.ActiveScanCount);
+                throw new InvalidOperationException("simulated scan failure");
+            }));
+
+            Assert.Equal(0, reclaimer.ActiveScanCount);
+            Assert.Equal(0, reclaimer.ActiveCount);
+            await exFired.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, Volatile.Read(ref exCount));
+        }
+
+        // Part B: cancellation thrown inside scan.
+        int cancelCount = 0;
+        var cancelFired = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (var reclaimer = new ArchiveIdleMemoryReclaimer(
+            debounceDelay: TimeSpan.FromMilliseconds(80),
+            reclaimAction: () =>
+            {
+                Interlocked.Increment(ref cancelCount);
+                cancelFired.TrySetResult(true);
+            }))
+        {
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+
+            Assert.Throws<OperationCanceledException>((Action)(() =>
+            {
+                using var s = reclaimer.BeginScanScope();
+                Assert.Equal(1, reclaimer.ActiveScanCount);
+                cts.Token.ThrowIfCancellationRequested();
+            }));
+
+            Assert.Equal(0, reclaimer.ActiveScanCount);
+            Assert.Equal(0, reclaimer.ActiveCount);
+            await cancelFired.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, Volatile.Read(ref cancelCount));
+        }
+    }
+
+    [Fact]
+    public async Task ScopeGuard_DoubleDispose_IsIdempotentAndCannotUnderflowOrDecrementSibling()
+    {
+        int count = 0;
+        var fired = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var reclaimer = new ArchiveIdleMemoryReclaimer(
+            debounceDelay: TimeSpan.FromMilliseconds(80),
+            reclaimAction: () =>
+            {
+                Interlocked.Increment(ref count);
+                fired.TrySetResult(true);
+            });
+
+        // Double-disposing a lone scan scope cannot underflow.
+        var lone = reclaimer.BeginScanScope();
+        lone.Dispose();
+        lone.Dispose();
+        Assert.Equal(0, reclaimer.ActiveScanCount);
+        Assert.Equal(0, reclaimer.ActiveCount);
+        await fired.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, Volatile.Read(ref count));
+
+        // Double-disposing s1 while sibling s2 is active leaves s2 intact.
+        count = 0;
+        var secondFired = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var reclaimer2 = new ArchiveIdleMemoryReclaimer(
+            debounceDelay: TimeSpan.FromMilliseconds(80),
+            reclaimAction: () =>
+            {
+                Interlocked.Increment(ref count);
+                secondFired.TrySetResult(true);
+            });
+
+        var s1 = reclaimer2.BeginScanScope();
+        var s2 = reclaimer2.BeginScanScope();
+        Assert.Equal(2, reclaimer2.ActiveScanCount);
+
+        s1.Dispose();
+        s1.Dispose();
+        Assert.Equal(1, reclaimer2.ActiveScanCount);
+        Assert.Equal(1, reclaimer2.ActiveCount);
+
+        await Task.Delay(220);
+        Assert.Equal(0, Volatile.Read(ref count));
+
+        s2.Dispose();
+        s2.Dispose();
+        Assert.Equal(0, reclaimer2.ActiveScanCount);
+        Assert.Equal(0, reclaimer2.ActiveCount);
+
+        await secondFired.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, Volatile.Read(ref count));
+
+        // Double-disposing transfer scope t1 while sibling t2 is active leaves t2 intact and triggers no reclaim.
+        var t1 = reclaimer2.BeginTransferScope();
+        var t2 = reclaimer2.BeginTransferScope();
+        Assert.Equal(2, reclaimer2.ActiveTransferCount);
+
+        t1.Dispose();
+        t1.Dispose();
+        Assert.Equal(1, reclaimer2.ActiveTransferCount);
+
+        t2.Dispose();
+        t2.Dispose();
+        Assert.Equal(0, reclaimer2.ActiveTransferCount);
+        Assert.Equal(0, reclaimer2.ActiveCount);
+
+        await Task.Delay(220);
+        Assert.Equal(1, Volatile.Read(ref count));
+    }
 }

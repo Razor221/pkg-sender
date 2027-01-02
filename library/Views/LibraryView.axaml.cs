@@ -357,6 +357,8 @@ public partial class LibraryView : UserControl
         try { _monitorTimer.Stop(); } catch { }
         try { _searchTimer.Stop(); } catch { }
         StopPcAnnounce();
+        var consoleScope = Interlocked.Exchange(ref _consolePullTransferScope, null);
+        try { consoleScope?.Dispose(); } catch { }
 
         RangeFileServer? serverToDispose;
         List<InFlightPush> inFlightToCancel;
@@ -1474,6 +1476,7 @@ public partial class LibraryView : UserControl
             _consoleSpeed.Remove(row);
             _consoleIdle.Remove(row);
             _consoleLastReq.Remove(consoleId);
+            SyncConsolePullTransferScope();
             _server?.Revoke(consoleId);
             ReleaseArchiveLease(consoleId, force: true);
             Post(() =>
@@ -2562,6 +2565,7 @@ public partial class LibraryView : UserControl
                 ? $"{archName}\n{mode}"
                 : $"{archName} → {info.ArchiveEntryKey}\n{mode}";
         }
+        var cover = info.Cover;
         return new GameItem
         {
             Path = path,
@@ -2590,8 +2594,8 @@ public partial class LibraryView : UserControl
             IsSolidDeferred = info.IsSolidDeferred,
             ArchiveVolumes = info.ArchiveVolumes,
             OriginTooltip = originTip,
-            Cover = info.Cover,
-            HasCover = info.Cover != null,
+            Cover = cover,
+            HasCover = cover != null,
             IconData = info.IconData,
             IsPs5 = (info.Platform ?? "").StartsWith("PS5"),
             IsPs4 = (info.Platform ?? "").StartsWith("PS4"),
@@ -2695,6 +2699,7 @@ public partial class LibraryView : UserControl
             return;
         _m.IsBusy = true;
         _m.Status = roots.Count == 0 ? "Add a folder or drives first." : "Scanning…";
+        using var scanScope = ArchiveIdleMemoryReclaimer.Default.BeginScanScope();
         try
         {
             var prog = new Progress<string>(s => Post(() => _m.Status = s));
@@ -2702,7 +2707,7 @@ public partial class LibraryView : UserControl
                 roots,
                 prog,
                 passwordLookup: p => _passwords.TryGet(p, out var pwd) ? pwd : null);
-            Post(() => FillList(found, merge));
+            await Dispatcher.UIThread.InvokeAsync(() => FillList(found, merge));
         }
         finally
         {
@@ -2744,7 +2749,11 @@ public partial class LibraryView : UserControl
         lock (_runLock)
         {
             if (!merge)
+            {
                 _all.Clear();
+                _ctxGame = null;
+                _ctxPicked.Clear();
+            }
             else if (foundPaths.Count > 0 || foundArchivePhysicalPaths.Count > 0)
             {
                 for (int i = _all.Count - 1; i >= 0; i--)
@@ -3080,6 +3089,9 @@ public partial class LibraryView : UserControl
     {
         _allVersion++;
         _filterCacheValid = false;
+        _filterCacheKey = "";
+        _filterCache = new();
+        _filterCacheFolders = new();
     }
 
     /// <summary>Pure filter+sort over a snapshot (background-thread safe).</summary>
@@ -3467,95 +3479,98 @@ public partial class LibraryView : UserControl
                     resume = dlg.Result == CopyChoiceDialog.Choice.Resume;
                 }
             }
-            _m.Status = $"Copying {g.Title} to homebrew…";
-            // Local preflight: can our own server serve this id at all?
-            string localCheck;
-            try
+            using (ArchiveIdleMemoryReclaimer.Default.BeginTransferScope())
             {
-                using var hc = new System.Net.Http.HttpClient(
-                    new System.Net.Http.HttpClientHandler { UseProxy = false })
-                    { Timeout = TimeSpan.FromSeconds(10) };
-                using var hr = await hc.SendAsync(new System.Net.Http.HttpRequestMessage(
-                    System.Net.Http.HttpMethod.Head, url));
-                localCheck = ((int)hr.StatusCode).ToString();
-            }
-            catch (Exception ex)
-            {
-                localCheck = "LOCAL-FAIL:" + Short(ex.Message);
-            }
-            var (started, reply) = await LoopDPI.Core.ConsoleClient.PullAsync(_m.PsIp, url, remote, resume);
-            PullLog($"{DateTime.Now:HH:mm:ss} {g.Title} local={localCheck} started={started} reply={reply}");
-            if (started)
-            {
-                ok++;
-                // Copy rows live in the queue below with their own progress
-                // bar (State "copying": per-row ⏸ pauses the receiver pull).
-                var row = new QueueItem { Game = g, State = "copying", Message = resume ? "resuming…" : "copying…", Percent = 0 };
-                _m.Queue.Add(row);
-                UpdateQueueLabel();
-                // Follow the copy: poll the receiver's pull progress so a
-                // 36GB image doesn't look dead while it downloads.
-                long lastGot = 0;
-                DateTime lastT = DateTime.UtcNow;
-                for (int t = 0; t < 7200; t++)
+                _m.Status = $"Copying {g.Title} to homebrew…";
+                // Local preflight: can our own server serve this id at all?
+                string localCheck;
+                try
                 {
-                    await Task.Delay(3000);
-                    if (!_m.Queue.Contains(row))
-                        break; // user removed the row
-                    var (active, name, got, want, isPaused) = await LoopDPI.Core.ConsoleClient.GetPullAsync(_m.PsIp);
-                    if (!active)
+                    using var hc = new System.Net.Http.HttpClient(
+                        new System.Net.Http.HttpClientHandler { UseProxy = false })
+                        { Timeout = TimeSpan.FromSeconds(10) };
+                    using var hr = await hc.SendAsync(new System.Net.Http.HttpRequestMessage(
+                        System.Net.Http.HttpMethod.Head, url));
+                    localCheck = ((int)hr.StatusCode).ToString();
+                }
+                catch (Exception ex)
+                {
+                    localCheck = "LOCAL-FAIL:" + Short(ex.Message);
+                }
+                var (started, reply) = await LoopDPI.Core.ConsoleClient.PullAsync(_m.PsIp, url, remote, resume);
+                PullLog($"{DateTime.Now:HH:mm:ss} {g.Title} local={localCheck} started={started} reply={reply}");
+                if (started)
+                {
+                    ok++;
+                    // Copy rows live in the queue below with their own progress
+                    // bar (State "copying": per-row ⏸ pauses the receiver pull).
+                    var row = new QueueItem { Game = g, State = "copying", Message = resume ? "resuming…" : "copying…", Percent = 0 };
+                    _m.Queue.Add(row);
+                    UpdateQueueLabel();
+                    // Follow the copy: poll the receiver's pull progress so a
+                    // 36GB image doesn't look dead while it downloads.
+                    long lastGot = 0;
+                    DateTime lastT = DateTime.UtcNow;
+                    for (int t = 0; t < 7200; t++)
                     {
-                        if (_copyStop)
+                        await Task.Delay(3000);
+                        if (!_m.Queue.Contains(row))
+                            break; // user removed the row
+                        var (active, name, got, want, isPaused) = await LoopDPI.Core.ConsoleClient.GetPullAsync(_m.PsIp);
+                        if (!active)
                         {
-                            row.State = "failed";
-                            row.Message = "stopped — partial kept, Copy again to resume";
+                            if (_copyStop)
+                            {
+                                row.State = "failed";
+                                row.Message = "stopped — partial kept, Copy again to resume";
+                                break;
+                            }
+                            // Worker is done (or died fast) — verify by size,
+                            // never trust silence: compare remote vs local bytes.
+                            var (exists, size) = await LoopDPI.Core.ConsoleClient.StatAsync(_m.PsIp, remote);
+                            if (exists && size == g.SizeBytes && g.SizeBytes > 0)
+                            {
+                                Post(() => MarkSent(row, Program.FormatSize(size) + " verified ✓"));
+                            }
+                            else
+                            {
+                                row.State = "failed";
+                                row.Message = exists
+                                    ? $"size mismatch (console {Program.FormatSize(size)}) — retry"
+                                    : "not on console — check console notification, retry";
+                            }
                             break;
                         }
-                        // Worker is done (or died fast) — verify by size,
-                        // never trust silence: compare remote vs local bytes.
-                        var (exists, size) = await LoopDPI.Core.ConsoleClient.StatAsync(_m.PsIp, remote);
-                        if (exists && size == g.SizeBytes && g.SizeBytes > 0)
+                        DateTime now = DateTime.UtcNow;
+                        double dt = (now - lastT).TotalSeconds;
+                        double bps = dt > 0.5 && got >= lastGot ? (got - lastGot) / dt : -1;
+                        lastGot = got;
+                        lastT = now;
+                        row.Percent = want > 0 ? Math.Min(100, got * 100.0 / want) : 0;
+                        row.Message = isPaused ? "paused" : want > 0
+                            ? $"{Program.FormatSize(got)} / {Program.FormatSize(want)}"
+                            : $"{Program.FormatSize(got)}";
+                        // Live speed lives in the bottom bar (same as PKG installs).
+                        if (isPaused)
+                            Post(() => { _m.SpeedText = "paused"; _m.EtaText = ""; });
+                        else if (bps >= 0)
                         {
-                            Post(() => MarkSent(row, Program.FormatSize(size) + " verified ✓"));
+                            string eta = bps > 0 && want > got ? FormatEta((want - got) / bps) : "";
+                            string spd = FormatSpeed(bps);
+                            Post(() => { _m.SpeedText = spd; _m.EtaText = eta; });
                         }
-                        else
-                        {
-                            row.State = "failed";
-                            row.Message = exists
-                                ? $"size mismatch (console {Program.FormatSize(size)}) — retry"
-                                : "not on console — check console notification, retry";
-                        }
-                        break;
                     }
-                    DateTime now = DateTime.UtcNow;
-                    double dt = (now - lastT).TotalSeconds;
-                    double bps = dt > 0.5 && got >= lastGot ? (got - lastGot) / dt : -1;
-                    lastGot = got;
-                    lastT = now;
-                    row.Percent = want > 0 ? Math.Min(100, got * 100.0 / want) : 0;
-                    row.Message = isPaused ? "paused" : want > 0
-                        ? $"{Program.FormatSize(got)} / {Program.FormatSize(want)}"
-                        : $"{Program.FormatSize(got)}";
-                    // Live speed lives in the bottom bar (same as PKG installs).
-                    if (isPaused)
-                        Post(() => { _m.SpeedText = "paused"; _m.EtaText = ""; });
-                    else if (bps >= 0)
+                    if (row.State == "copying" && _m.Queue.Contains(row))
                     {
-                        string eta = bps > 0 && want > got ? FormatEta((want - got) / bps) : "";
-                        string spd = FormatSpeed(bps);
-                        Post(() => { _m.SpeedText = spd; _m.EtaText = eta; });
+                        row.State = "failed";
+                        row.Message = "stalled — retry Copy images";
                     }
+                    ClearCopySpeed();
+                    UpdateQueueLabel();
                 }
-                if (row.State == "copying" && _m.Queue.Contains(row))
-                {
-                    row.State = "failed";
-                    row.Message = "stalled — retry Copy images";
-                }
-                ClearCopySpeed();
-                UpdateQueueLabel();
+                else
+                    _m.Status = $"Copy failed for {g.Title}: local={localCheck} console={CopyHint(reply)}";
             }
-            else
-                _m.Status = $"Copy failed for {g.Title}: local={localCheck} console={CopyHint(reply)}";
         }
         if (ok > 0)
             _m.Status = picked.Count == ok
@@ -3622,7 +3637,22 @@ public partial class LibraryView : UserControl
     // id with an auto-created queue row so progress, speed and ETA show up
     // in the Send queue and the bottom status bar, exactly like Send PKG.
     private readonly Dictionary<string, QueueItem> _consoleRows = new(StringComparer.OrdinalIgnoreCase);
+    private IDisposable? _consolePullTransferScope;
     private readonly Dictionary<QueueItem, string> _consoleRowIds = new();
+
+    private void SyncConsolePullTransferScope()
+    {
+        if (_consoleRows.Count > 0)
+        {
+            _consolePullTransferScope ??= ArchiveIdleMemoryReclaimer.Default.BeginTransferScope();
+        }
+        else if (_consolePullTransferScope != null)
+        {
+            var scope = _consolePullTransferScope;
+            _consolePullTransferScope = null;
+            scope.Dispose();
+        }
+    }
     private readonly Dictionary<QueueItem, (DateTime T, long Bytes)> _consoleSpeed = new();
     private readonly Dictionary<QueueItem, int> _consoleIdle = new();
     private readonly Dictionary<string, DateTime> _consoleLastReq = new(StringComparer.OrdinalIgnoreCase);
@@ -3840,79 +3870,94 @@ public partial class LibraryView : UserControl
 
     private async Task RunQueueAsync()
     {
+        using var transferScope = ArchiveIdleMemoryReclaimer.Default.BeginTransferScope();
+        bool exitedCleanly = false;
         Post(() => _m.IsSending = true);
-        for (;;)
+        try
         {
             for (;;)
             {
-                List<QueueItem> toPush;
-                bool hasActive;
+                for (;;)
+                {
+                    List<QueueItem> toPush;
+                    bool hasActive;
+                    lock (_runLock)
+                    {
+                        // Paused rows stay queued until started again.
+                        // Waiting rows stay in _runQueue: reorderable, pausable.
+                        var waiting = _runQueue.Where(q => !q.IsPaused).ToList();
+                        toPush = waiting;
+                        if (_m.SequentialMode && waiting.Count > 0)
+                        {
+                            // One-by-one: hold while a previous download is alive.
+                            bool held = false;
+                            foreach (var a in _activeIds.Keys)
+                            {
+                                if (a.IsPaused)
+                                {
+                                    held = true;
+                                    break;
+                                }
+                                DateTime lastT;
+                                if (_stallSince.TryGetValue(a, out var st))
+                                    lastT = st.T;
+                                else if (!_activeSince.TryGetValue(a, out lastT))
+                                    continue;
+                                if ((DateTime.UtcNow - lastT) < GateSkipAfter)
+                                {
+                                    held = true;
+                                    break;
+                                }
+                            }
+                            toPush = held ? new List<QueueItem>() : waiting.Take(1).ToList();
+                        }
+                        foreach (var q in toPush)
+                            _runQueue.Remove(q);
+                        hasActive = _activeIds.Count > 0;
+                        if (toPush.Count == 0 && !hasActive)
+                            break;
+                    }
+                    foreach (var qi in toPush)
+                        await PushOneAsync(qi);
+                    await Task.Delay(1000);
+                }
+                // Exited inner loop: drained. Late arrivals (enqueued just now)
+                // must not get stranded: re-check atomically.
+                bool done;
+                bool anyPausedQueued = false;
                 lock (_runLock)
                 {
-                    // Paused rows stay queued until started again.
-                    // Waiting rows stay in _runQueue: reorderable, pausable.
-                    var waiting = _runQueue.Where(q => !q.IsPaused).ToList();
-                    toPush = waiting;
-                    if (_m.SequentialMode && waiting.Count > 0)
+                    // A queue of only paused rows is idle: the worker exits,
+                    // resume restarts it.
+                    bool pending = _runQueue.Any(q => !q.IsPaused);
+                    anyPausedQueued = _runQueue.Any(q => q.IsPaused);
+                    if (pending || _activeIds.Count > 0)
                     {
-                        // One-by-one: hold while a previous download is alive.
-                        bool held = false;
-                        foreach (var a in _activeIds.Keys)
-                        {
-                            if (a.IsPaused)
-                            {
-                                held = true;
-                                break;
-                            }
-                            DateTime lastT;
-                            if (_stallSince.TryGetValue(a, out var st))
-                                lastT = st.T;
-                            else if (!_activeSince.TryGetValue(a, out lastT))
-                                continue;
-                            if ((DateTime.UtcNow - lastT) < GateSkipAfter)
-                            {
-                                held = true;
-                                break;
-                            }
-                        }
-                        toPush = held ? new List<QueueItem>() : waiting.Take(1).ToList();
+                        done = false;
                     }
-                    foreach (var q in toPush)
-                        _runQueue.Remove(q);
-                    hasActive = _activeIds.Count > 0;
-                    if (toPush.Count == 0 && !hasActive)
-                        break;
+                    else
+                    {
+                        done = true;
+                        _running = false;
+                    }
                 }
-                foreach (var qi in toPush)
-                    await PushOneAsync(qi);
-                await Task.Delay(1000);
+                if (done)
+                {
+                    exitedCleanly = true;
+                    if (!anyPausedQueued)
+                        Post(() => { _m.Status = "Queue finished."; _m.EtaText = ""; _m.SpeedText = ""; });
+                    Post(() => _m.IsSending = false);
+                    return;
+                }
             }
-            // Exited inner loop: drained. Late arrivals (enqueued just now)
-            // must not get stranded: re-check atomically.
-            bool done;
-            bool anyPausedQueued = false;
-            lock (_runLock)
+        }
+        finally
+        {
+            if (!exitedCleanly)
             {
-                // A queue of only paused rows is idle: the worker exits,
-                // resume restarts it.
-                bool pending = _runQueue.Any(q => !q.IsPaused);
-                anyPausedQueued = _runQueue.Any(q => q.IsPaused);
-                if (pending || _activeIds.Count > 0)
-                {
-                    done = false;
-                }
-                else
-                {
-                    done = true;
+                lock (_runLock)
                     _running = false;
-                }
-            }
-            if (done)
-            {
-                if (!anyPausedQueued)
-                    Post(() => { _m.Status = "Queue finished."; _m.EtaText = ""; _m.SpeedText = ""; });
                 Post(() => _m.IsSending = false);
-                return;
             }
         }
     }
@@ -5212,6 +5257,7 @@ public partial class LibraryView : UserControl
             _consoleSpeed.Remove(existing);
             _consoleIdle.Remove(existing);
             _consoleLastReq.Remove(id);
+            SyncConsolePullTransferScope();
         }
         // Already tracked by a Send PKG / Copy row? Let that path own it.
         lock (_runLock)
@@ -5277,6 +5323,7 @@ public partial class LibraryView : UserControl
         _consoleLastReq[id] = now;
         _consoleSpeed[row] = (now, _server.ServedFor(id));
         _consoleIdle[row] = 0;
+        SyncConsolePullTransferScope();
         UpdateQueueLabel();
     }
 
@@ -5401,6 +5448,7 @@ public partial class LibraryView : UserControl
                 UpdateQueueLabel();
             }
         }
+        SyncConsolePullTransferScope();
         if (_consoleRows.Count > 0)
         {
             if (!HasActiveSendRows())

@@ -1,7 +1,10 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -45,8 +48,8 @@ public static class LibraryScanner
         {
             if (File.Exists(CachePath))
             {
-                var c = JsonSerializer.Deserialize<CacheFile>(File.ReadAllText(CachePath));
-                if (c?.Roots != null)
+                var c = ReadCacheStreaming(CachePath, rootsOnly: true);
+                if (c.Roots != null)
                     return c.Roots.Where(Directory.Exists).ToList();
             }
         }
@@ -62,7 +65,7 @@ public static class LibraryScanner
         {
             Directory.CreateDirectory(Path.GetDirectoryName(CachePath)!);
             var (games, archives) = LoadCache();
-            File.WriteAllText(CachePath, JsonSerializer.Serialize(new CacheFile(roots, games, CacheVersion, archives)));
+            WriteCacheStreaming(CachePath, new CacheFile(roots, games, CacheVersion, archives));
         }
         catch
         {
@@ -89,8 +92,8 @@ public static class LibraryScanner
         {
             if (File.Exists(CachePath))
             {
-                var c = JsonSerializer.Deserialize<CacheFile>(File.ReadAllText(CachePath));
-                if (c?.Games != null && c.Version == CacheVersion)
+                var c = ReadCacheStreaming(CachePath, rootsOnly: false);
+                if (c.Games != null && c.Version == CacheVersion)
                     return (c.Games, c.Archives ?? new Dictionary<string, CachedArchive>(StringComparer.OrdinalIgnoreCase));
             }
         }
@@ -98,6 +101,482 @@ public static class LibraryScanner
         {
         }
         return (new Dictionary<string, CachedGame>(), new Dictionary<string, CachedArchive>(StringComparer.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// Non-pooled IBufferWriter backed by a single GC-collectible byte[] that flushes
+    /// directly to a FileStream so Utf8JsonWriter never rents LOH buffers from ArrayPool.Shared.
+    /// </summary>
+    private sealed class NonPooledStreamBufferWriter : IBufferWriter<byte>
+    {
+        private readonly Stream _stream;
+        private byte[] _buffer;
+        private int _written;
+
+        public NonPooledStreamBufferWriter(Stream stream, int initialCapacity = 64 * 1024)
+        {
+            _stream = stream;
+            _buffer = new byte[initialCapacity];
+        }
+
+        public void Advance(int count) => _written += count;
+
+        public Memory<byte> GetMemory(int sizeHint = 0)
+        {
+            EnsureCapacity(sizeHint);
+            return _buffer.AsMemory(_written);
+        }
+
+        public Span<byte> GetSpan(int sizeHint = 0)
+        {
+            EnsureCapacity(sizeHint);
+            return _buffer.AsSpan(_written);
+        }
+
+        public void FlushToStream()
+        {
+            if (_written > 0)
+            {
+                _stream.Write(_buffer, 0, _written);
+                _written = 0;
+            }
+        }
+
+        private void EnsureCapacity(int sizeHint)
+        {
+            int need = Math.Max(sizeHint, 4096);
+            if (_buffer.Length - _written >= need)
+                return;
+            FlushToStream();
+            if (_buffer.Length < need)
+                _buffer = new byte[Math.Max(need, _buffer.Length * 2)];
+        }
+    }
+
+    private static int HexDigit(byte b) => b switch
+    {
+        >= (byte)'0' and <= (byte)'9' => b - '0',
+        >= (byte)'a' and <= (byte)'f' => b - 'a' + 10,
+        >= (byte)'A' and <= (byte)'F' => b - 'A' + 10,
+        _ => 0,
+    };
+
+    private static int ParseHex4(ReadOnlySpan<byte> src, int offset) =>
+        (HexDigit(src[offset]) << 12) |
+        (HexDigit(src[offset + 1]) << 8) |
+        (HexDigit(src[offset + 2]) << 4) |
+        HexDigit(src[offset + 3]);
+
+    /// <summary>
+    /// Decodes a JSON string token without renting large char[] buffers from ArrayPool.Shared.
+    /// Small escaped strings delegate to Utf8JsonReader.GetString(); large escaped strings
+    /// (such as legacy \u002B Base64 IconB64 payloads) decode into a reusable GC-collectible byte[].
+    /// </summary>
+    private static string ReadJsonStringNoPool(ref Utf8JsonReader reader, ref byte[]? scratch)
+    {
+        if (!reader.ValueIsEscaped)
+            return Encoding.UTF8.GetString(reader.ValueSpan);
+        if (reader.ValueSpan.Length < 40_000)
+            return reader.GetString() ?? "";
+
+        ReadOnlySpan<byte> src = reader.ValueSpan;
+        if (scratch == null || scratch.Length < src.Length)
+            scratch = new byte[src.Length];
+
+        byte[] dst = scratch;
+        int o = 0;
+        Span<char> charBuf = stackalloc char[2];
+        for (int i = 0; i < src.Length; i++)
+        {
+            byte b = src[i];
+            if (b == (byte)'\\' && i + 1 < src.Length)
+            {
+                byte n = src[++i];
+                switch (n)
+                {
+                    case (byte)'"': dst[o++] = (byte)'"'; break;
+                    case (byte)'\\': dst[o++] = (byte)'\\'; break;
+                    case (byte)'/': dst[o++] = (byte)'/'; break;
+                    case (byte)'b': dst[o++] = (byte)'\b'; break;
+                    case (byte)'f': dst[o++] = (byte)'\f'; break;
+                    case (byte)'n': dst[o++] = (byte)'\n'; break;
+                    case (byte)'r': dst[o++] = (byte)'\r'; break;
+                    case (byte)'t': dst[o++] = (byte)'\t'; break;
+                    case (byte)'u' when i + 4 < src.Length:
+                        int code = ParseHex4(src, i + 1);
+                        i += 4;
+                        if (code < 0x80)
+                        {
+                            dst[o++] = (byte)code;
+                        }
+                        else if (char.IsHighSurrogate((char)code) &&
+                                 i + 6 < src.Length &&
+                                 src[i + 1] == (byte)'\\' &&
+                                 src[i + 2] == (byte)'u')
+                        {
+                            int low = ParseHex4(src, i + 3);
+                            if (char.IsLowSurrogate((char)low))
+                            {
+                                i += 6;
+                                charBuf[0] = (char)code;
+                                charBuf[1] = (char)low;
+                                o += Encoding.UTF8.GetBytes(charBuf, dst.AsSpan(o));
+                            }
+                            else
+                            {
+                                charBuf[0] = (char)code;
+                                o += Encoding.UTF8.GetBytes(charBuf.Slice(0, 1), dst.AsSpan(o));
+                            }
+                        }
+                        else
+                        {
+                            charBuf[0] = (char)code;
+                            o += Encoding.UTF8.GetBytes(charBuf.Slice(0, 1), dst.AsSpan(o));
+                        }
+                        break;
+                    default:
+                        dst[o++] = n;
+                        break;
+                }
+            }
+            else
+            {
+                dst[o++] = b;
+            }
+        }
+        return Encoding.UTF8.GetString(dst, 0, o);
+    }
+
+    private static CacheFile ReadCacheStreaming(string path, bool rootsOnly)
+    {
+        var roots = new List<string>();
+        var games = new Dictionary<string, CachedGame>();
+        var archives = new Dictionary<string, CachedArchive>(StringComparer.OrdinalIgnoreCase);
+        int version = 0;
+
+        using var fs = File.OpenRead(path);
+        byte[] buf = new byte[64 * 1024];
+        byte[]? unescapeScratch = null;
+        int filled = 0;
+        bool checkedBom = false;
+        var state = new JsonReaderState();
+
+        // 0=top, 1=Roots, 2=Games, 3=Version, 4=Archives
+        int section = 0;
+        string? curKey = null;
+        string? curProp = null;
+
+        long gSize = 0, gMtime = 0;
+        string gTitle = "", gCid = "", gTid = "", gPlat = "", gDesc = "", gIcon = "", gFmt = "", gVer = "", gCType = "";
+        bool gFolder = false, gDlc = false, gComp = false, gEnc = false, gPwd = false, gSolid = false;
+        string? gAPath = null, gAKey = null, gAFmt = null, gDigest = null;
+
+        long aSize = 0, aMtime = 0;
+        int aVols = 0;
+        bool aPwd = false;
+        List<string>? aKeys = null;
+        bool inEntryKeys = false;
+
+        while (true)
+        {
+            int read = fs.Read(buf, filled, buf.Length - filled);
+            filled += read;
+            bool isFinal = read == 0;
+            if (filled == 0)
+                break;
+
+            int startOffset = 0;
+            if (!checkedBom && (filled >= 3 || isFinal))
+            {
+                checkedBom = true;
+                if (filled >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF)
+                    startOffset = 3;
+            }
+            else if (!checkedBom)
+            {
+                continue;
+            }
+
+            var reader = new Utf8JsonReader(buf.AsSpan(startOffset, filled - startOffset), isFinal, state);
+            bool stopEarly = false;
+            while (reader.Read())
+            {
+                JsonTokenType tt = reader.TokenType;
+                int depth = reader.CurrentDepth;
+
+                if (depth == 1 && tt == JsonTokenType.PropertyName)
+                {
+                    if (reader.ValueTextEquals("Roots"u8)) section = 1;
+                    else if (reader.ValueTextEquals("Games"u8)) section = 2;
+                    else if (reader.ValueTextEquals("Version"u8)) section = 3;
+                    else if (reader.ValueTextEquals("Archives"u8)) section = 4;
+                    else section = 0;
+                    curKey = null;
+                    curProp = null;
+                    inEntryKeys = false;
+                    continue;
+                }
+
+                if (section == 1)
+                {
+                    if (tt == JsonTokenType.String && depth == 2)
+                    {
+                        string s = ReadJsonStringNoPool(ref reader, ref unescapeScratch);
+                        if (!string.IsNullOrEmpty(s))
+                            roots.Add(s);
+                    }
+                    else if (depth == 1 && (tt == JsonTokenType.EndArray || tt == JsonTokenType.Null))
+                    {
+                        section = 0;
+                        if (rootsOnly)
+                        {
+                            stopEarly = true;
+                            break;
+                        }
+                    }
+                }
+                else if (section == 3 && !rootsOnly)
+                {
+                    if (depth == 1 && (tt == JsonTokenType.Number || tt == JsonTokenType.Null))
+                    {
+                        if (tt == JsonTokenType.Number)
+                            version = reader.GetInt32();
+                        section = 0;
+                    }
+                }
+                else if (section == 2 && !rootsOnly)
+                {
+                    if (depth == 2 && tt == JsonTokenType.PropertyName)
+                    {
+                        curKey = ReadJsonStringNoPool(ref reader, ref unescapeScratch);
+                        curProp = null;
+                        gSize = 0;
+                        gMtime = 0;
+                        gTitle = gCid = gTid = gPlat = gDesc = gIcon = gFmt = gVer = gCType = "";
+                        gFolder = gDlc = gComp = gEnc = gPwd = gSolid = false;
+                        gAPath = gAKey = gAFmt = gDigest = null;
+                    }
+                    else if (depth == 3 && tt == JsonTokenType.PropertyName)
+                    {
+                        curProp = ReadJsonStringNoPool(ref reader, ref unescapeScratch);
+                    }
+                    else if (depth == 3 && curProp != null)
+                    {
+                        if (tt is JsonTokenType.StartObject or JsonTokenType.StartArray)
+                        {
+                            curProp = null;
+                            continue;
+                        }
+                        switch (curProp)
+                        {
+                            case "Size": if (tt == JsonTokenType.Number) gSize = reader.GetInt64(); break;
+                            case "Mtime": if (tt == JsonTokenType.Number) gMtime = reader.GetInt64(); break;
+                            case "Title": if (tt == JsonTokenType.String) gTitle = ReadJsonStringNoPool(ref reader, ref unescapeScratch); break;
+                            case "ContentId": if (tt == JsonTokenType.String) gCid = ReadJsonStringNoPool(ref reader, ref unescapeScratch); break;
+                            case "TitleId": if (tt == JsonTokenType.String) gTid = ReadJsonStringNoPool(ref reader, ref unescapeScratch); break;
+                            case "Platform": if (tt == JsonTokenType.String) gPlat = ReadJsonStringNoPool(ref reader, ref unescapeScratch); break;
+                            case "Description": if (tt == JsonTokenType.String) gDesc = ReadJsonStringNoPool(ref reader, ref unescapeScratch); break;
+                            case "IconB64": if (tt == JsonTokenType.String) gIcon = ReadJsonStringNoPool(ref reader, ref unescapeScratch); break;
+                            case "Format": if (tt == JsonTokenType.String) gFmt = ReadJsonStringNoPool(ref reader, ref unescapeScratch); break;
+                            case "IsFolder": if (tt is JsonTokenType.True or JsonTokenType.False) gFolder = reader.GetBoolean(); break;
+                            case "Version": if (tt == JsonTokenType.String) gVer = ReadJsonStringNoPool(ref reader, ref unescapeScratch); break;
+                            case "ContentType": if (tt == JsonTokenType.String) gCType = ReadJsonStringNoPool(ref reader, ref unescapeScratch); break;
+                            case "IsDlc": if (tt is JsonTokenType.True or JsonTokenType.False) gDlc = reader.GetBoolean(); break;
+                            case "ArchivePath": gAPath = tt == JsonTokenType.String ? ReadJsonStringNoPool(ref reader, ref unescapeScratch) : null; break;
+                            case "ArchiveEntryKey": gAKey = tt == JsonTokenType.String ? ReadJsonStringNoPool(ref reader, ref unescapeScratch) : null; break;
+                            case "ArchiveFormat": gAFmt = tt == JsonTokenType.String ? ReadJsonStringNoPool(ref reader, ref unescapeScratch) : null; break;
+                            case "IsArchiveCompressed": if (tt is JsonTokenType.True or JsonTokenType.False) gComp = reader.GetBoolean(); break;
+                            case "IsEncrypted": if (tt is JsonTokenType.True or JsonTokenType.False) gEnc = reader.GetBoolean(); break;
+                            case "PasswordRequired": if (tt is JsonTokenType.True or JsonTokenType.False) gPwd = reader.GetBoolean(); break;
+                            case "IsSolidDeferred": if (tt is JsonTokenType.True or JsonTokenType.False) gSolid = reader.GetBoolean(); break;
+                            case "Digest": gDigest = tt == JsonTokenType.String ? ReadJsonStringNoPool(ref reader, ref unescapeScratch) : null; break;
+                        }
+                        curProp = null;
+                    }
+                    else if (depth == 2 && tt == JsonTokenType.EndObject && curKey != null)
+                    {
+                        games[curKey] = new CachedGame(gSize, gMtime, gTitle, gCid, gTid, gPlat, gDesc, gIcon, gFmt,
+                            gFolder, gVer, gCType, gDlc, gAPath, gAKey, gAFmt, gComp, gEnc, gPwd, gSolid, gDigest);
+                        curKey = null;
+                    }
+                    else if (depth == 1 && (tt == JsonTokenType.EndObject || tt == JsonTokenType.Null))
+                    {
+                        section = 0;
+                    }
+                }
+                else if (section == 4 && !rootsOnly)
+                {
+                    if (depth == 2 && tt == JsonTokenType.PropertyName)
+                    {
+                        curKey = ReadJsonStringNoPool(ref reader, ref unescapeScratch);
+                        curProp = null;
+                        aSize = 0;
+                        aMtime = 0;
+                        aVols = 0;
+                        aPwd = false;
+                        aKeys = new List<string>();
+                        inEntryKeys = false;
+                    }
+                    else if (depth == 3 && tt == JsonTokenType.PropertyName)
+                    {
+                        curProp = ReadJsonStringNoPool(ref reader, ref unescapeScratch);
+                        inEntryKeys = curProp == "EntryKeys";
+                    }
+                    else if (inEntryKeys)
+                    {
+                        if (depth == 4 && tt == JsonTokenType.String)
+                        {
+                            aKeys!.Add(ReadJsonStringNoPool(ref reader, ref unescapeScratch));
+                        }
+                        else if (depth == 3 && (tt == JsonTokenType.EndArray || tt == JsonTokenType.Null))
+                        {
+                            inEntryKeys = false;
+                            curProp = null;
+                        }
+                    }
+                    else if (depth == 3 && curProp != null)
+                    {
+                        if (tt is JsonTokenType.StartObject or JsonTokenType.StartArray)
+                        {
+                            curProp = null;
+                            continue;
+                        }
+                        switch (curProp)
+                        {
+                            case "CombinedSize": if (tt == JsonTokenType.Number) aSize = reader.GetInt64(); break;
+                            case "CombinedMtime": if (tt == JsonTokenType.Number) aMtime = reader.GetInt64(); break;
+                            case "VolumeCount": if (tt == JsonTokenType.Number) aVols = reader.GetInt32(); break;
+                            case "PasswordRequired": if (tt is JsonTokenType.True or JsonTokenType.False) aPwd = reader.GetBoolean(); break;
+                        }
+                        curProp = null;
+                    }
+                    else if (depth == 2 && tt == JsonTokenType.EndObject && curKey != null)
+                    {
+                        archives[curKey] = new CachedArchive(aSize, aMtime, aVols, aPwd, aKeys ?? new List<string>());
+                        curKey = null;
+                    }
+                    else if (depth == 1 && (tt == JsonTokenType.EndObject || tt == JsonTokenType.Null))
+                    {
+                        section = 0;
+                    }
+                }
+            }
+
+            if (stopEarly)
+                break;
+
+            int consumed = startOffset + (int)reader.BytesConsumed;
+            state = reader.CurrentState;
+            int leftover = filled - consumed;
+            if (leftover > 0)
+                Buffer.BlockCopy(buf, consumed, buf, 0, leftover);
+            filled = leftover;
+            if (isFinal)
+                break;
+            if (filled == buf.Length)
+                Array.Resize(ref buf, buf.Length * 2);
+        }
+
+        return new CacheFile(roots, games, version, archives);
+    }
+
+    private static void WriteCacheStreaming(string path, CacheFile c)
+    {
+        string tmpPath = path + ".tmp";
+        try
+        {
+            using (var fs = File.Create(tmpPath))
+            {
+                var bw = new NonPooledStreamBufferWriter(fs);
+                using var w = new Utf8JsonWriter(bw, new JsonWriterOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+
+                w.WriteStartObject();
+                w.WritePropertyName("Roots"u8);
+                w.WriteStartArray();
+                foreach (var r in c.Roots)
+                    w.WriteStringValue(r);
+                w.WriteEndArray();
+
+                w.WritePropertyName("Games"u8);
+                w.WriteStartObject();
+                foreach (var (k, g) in c.Games)
+                {
+                    w.WritePropertyName(k);
+                    w.WriteStartObject();
+                    w.WriteNumber("Size"u8, g.Size);
+                    w.WriteNumber("Mtime"u8, g.Mtime);
+                    w.WriteString("Title"u8, g.Title);
+                    w.WriteString("ContentId"u8, g.ContentId);
+                    w.WriteString("TitleId"u8, g.TitleId);
+                    w.WriteString("Platform"u8, g.Platform);
+                    w.WriteString("Description"u8, g.Description);
+                    w.WriteString("IconB64"u8, g.IconB64);
+                    w.WriteString("Format"u8, g.Format);
+                    w.WriteBoolean("IsFolder"u8, g.IsFolder);
+                    w.WriteString("Version"u8, g.Version);
+                    w.WriteString("ContentType"u8, g.ContentType);
+                    w.WriteBoolean("IsDlc"u8, g.IsDlc);
+                    if (g.ArchivePath != null) w.WriteString("ArchivePath"u8, g.ArchivePath); else w.WriteNull("ArchivePath"u8);
+                    if (g.ArchiveEntryKey != null) w.WriteString("ArchiveEntryKey"u8, g.ArchiveEntryKey); else w.WriteNull("ArchiveEntryKey"u8);
+                    if (g.ArchiveFormat != null) w.WriteString("ArchiveFormat"u8, g.ArchiveFormat); else w.WriteNull("ArchiveFormat"u8);
+                    w.WriteBoolean("IsArchiveCompressed"u8, g.IsArchiveCompressed);
+                    w.WriteBoolean("IsEncrypted"u8, g.IsEncrypted);
+                    w.WriteBoolean("PasswordRequired"u8, g.PasswordRequired);
+                    w.WriteBoolean("IsSolidDeferred"u8, g.IsSolidDeferred);
+                    if (g.Digest != null) w.WriteString("Digest"u8, g.Digest); else w.WriteNull("Digest"u8);
+                    w.WriteEndObject();
+                    w.Flush();
+                    bw.FlushToStream();
+                }
+                w.WriteEndObject();
+
+                w.WriteNumber("Version"u8, c.Version);
+                w.WritePropertyName("Archives"u8);
+                if (c.Archives == null)
+                {
+                    w.WriteNullValue();
+                }
+                else
+                {
+                    w.WriteStartObject();
+                    foreach (var (k, a) in c.Archives)
+                    {
+                        w.WritePropertyName(k);
+                        w.WriteStartObject();
+                        w.WriteNumber("CombinedSize"u8, a.CombinedSize);
+                        w.WriteNumber("CombinedMtime"u8, a.CombinedMtime);
+                        w.WriteNumber("VolumeCount"u8, a.VolumeCount);
+                        w.WriteBoolean("PasswordRequired"u8, a.PasswordRequired);
+                        w.WritePropertyName("EntryKeys"u8);
+                        w.WriteStartArray();
+                        foreach (var ek in a.EntryKeys)
+                            w.WriteStringValue(ek);
+                        w.WriteEndArray();
+                        w.WriteEndObject();
+                        w.Flush();
+                        bw.FlushToStream();
+                    }
+                    w.WriteEndObject();
+                }
+                w.WriteEndObject();
+                w.Flush();
+                bw.FlushToStream();
+            }
+
+            File.Move(tmpPath, path, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tmpPath))
+                    File.Delete(tmpPath);
+            }
+            catch
+            {
+            }
+            throw;
+        }
     }
 
     private static PkgInfo ToPkgInfo(CachedGame c, string key, long size, IReadOnlyList<string>? archiveVolumes = null)
@@ -482,7 +961,7 @@ public static class LibraryScanner
                     cache.Remove(k);
                 foreach (var k in archiveCache.Keys.Where(k => !seenArchives.Contains(k)).ToList())
                     archiveCache.Remove(k);
-                File.WriteAllText(CachePath, JsonSerializer.Serialize(new CacheFile(roots, cache, CacheVersion, archiveCache)));
+                WriteCacheStreaming(CachePath, new CacheFile(roots, cache, CacheVersion, archiveCache));
             }
             catch
             {

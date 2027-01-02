@@ -5,9 +5,9 @@ using System.Threading;
 namespace LoopDPI.Core;
 
 /// <summary>
-/// Tracks active <see cref="StreamingArchiveRangeSource"/> buffer leases and schedules
-/// a single debounced, background .NET 8 <see cref="GCCollectionMode.Aggressive"/>
-/// collection once all active leases drop to zero.
+/// Coordinates active streaming archive leases, library scans, and active transfers so a single
+/// debounced, background .NET 8 <see cref="GCCollectionMode.Aggressive"/> collection with one-shot
+/// LOH compaction fires only after all blocking work reaches zero.
 /// </summary>
 public sealed class ArchiveIdleMemoryReclaimer : IDisposable
 {
@@ -17,19 +17,24 @@ public sealed class ArchiveIdleMemoryReclaimer : IDisposable
     /// </summary>
     public static readonly TimeSpan DefaultDebounceDelay = TimeSpan.FromSeconds(6);
 
-    /// <summary>Shared process-wide reclaimer used by production streaming archive sources.</summary>
+    /// <summary>Shared process-wide reclaimer used by production streaming archive sources and desktop lifecycle.</summary>
     public static ArchiveIdleMemoryReclaimer Default { get; } = new();
 
     private readonly TimeSpan _debounceDelay;
     private readonly Action _reclaimAction;
     private readonly object _lock = new();
 
-    private int _activeCount;
+    private int _activeArchiveLeases;
+    private int _activeScans;
+    private int _activeTransfers;
+    private bool _reclaimNeeded;
     private long _scheduleGeneration;
     private long _pendingFollowUpGeneration;
     private Timer? _timer;
     private bool _reclaimInFlight;
     private bool _disposed;
+
+    private int TotalActiveLocked => _activeArchiveLeases + _activeScans + _activeTransfers;
 
     public ArchiveIdleMemoryReclaimer(TimeSpan? debounceDelay = null, Action? reclaimAction = null)
     {
@@ -48,13 +53,49 @@ public sealed class ArchiveIdleMemoryReclaimer : IDisposable
         get
         {
             lock (_lock)
-                return _activeCount;
+                return TotalActiveLocked;
+        }
+    }
+
+    public int ActiveArchiveLeaseCount
+    {
+        get
+        {
+            lock (_lock)
+                return _activeArchiveLeases;
+        }
+    }
+
+    public int ActiveScanCount
+    {
+        get
+        {
+            lock (_lock)
+                return _activeScans;
+        }
+    }
+
+    public int ActiveTransferCount
+    {
+        get
+        {
+            lock (_lock)
+                return _activeTransfers;
+        }
+    }
+
+    public bool IsReclaimPending
+    {
+        get
+        {
+            lock (_lock)
+                return _reclaimNeeded;
         }
     }
 
     /// <summary>
     /// Runs a single blocking, compacting full GC with one-shot LOH compaction so
-    /// released streaming ring/prefix buffers are decommitted cleanly in .NET 8.
+    /// released streaming ring/prefix buffers and scan garbage are decommitted cleanly in .NET 8.
     /// </summary>
     public static void ReclaimManagedMemory()
     {
@@ -70,11 +111,8 @@ public sealed class ArchiveIdleMemoryReclaimer : IDisposable
             if (_disposed)
                 return;
 
-            _activeCount++;
-            _scheduleGeneration++;
-            _pendingFollowUpGeneration = 0;
-            timerToDispose = _timer;
-            _timer = null;
+            _activeArchiveLeases++;
+            timerToDispose = CancelScheduledLocked();
         }
 
         DisposeTimerQuietly(timerToDispose);
@@ -85,48 +123,144 @@ public sealed class ArchiveIdleMemoryReclaimer : IDisposable
         Timer? timerToDispose = null;
         lock (_lock)
         {
-            if (_disposed || _activeCount <= 0)
+            if (_disposed || _activeArchiveLeases <= 0)
                 return;
 
-            _activeCount--;
-            if (_activeCount > 0)
+            _activeArchiveLeases--;
+            _reclaimNeeded = true;
+            if (TotalActiveLocked > 0)
                 return;
 
-            long gen = ++_scheduleGeneration;
-            timerToDispose = _timer;
-            _timer = null;
-
-            Timer newTimer;
-            bool restoreFlow = false;
-            AsyncFlowControl flow = default;
-            try
-            {
-                if (!ExecutionContext.IsFlowSuppressed())
-                {
-                    flow = ExecutionContext.SuppressFlow();
-                    restoreFlow = true;
-                }
-                newTimer = new Timer(OnDebounceElapsed, gen, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-            }
-            finally
-            {
-                if (restoreFlow)
-                    flow.Undo();
-            }
-
-            _timer = newTimer;
-            try
-            {
-                newTimer.Change(_debounceDelay, Timeout.InfiniteTimeSpan);
-            }
-            catch (ObjectDisposedException)
-            {
-                if (ReferenceEquals(_timer, newTimer))
-                    _timer = null;
-            }
+            timerToDispose = ArmTimerLocked();
         }
 
         DisposeTimerQuietly(timerToDispose);
+    }
+
+    /// <summary>
+    /// Marks a library scan as active, immediately cancelling any pending reclaim timer.
+    /// Disposing the returned scope marks reclaim needed and arms the single-shot debounce
+    /// once all active blocking work reaches zero.
+    /// </summary>
+    public IDisposable BeginScanScope()
+    {
+        Timer? timerToDispose;
+        lock (_lock)
+        {
+            if (_disposed)
+                return NoOpDisposable.Instance;
+
+            _activeScans++;
+            timerToDispose = CancelScheduledLocked();
+        }
+
+        DisposeTimerQuietly(timerToDispose);
+        return new ActivityScope(this, isScan: true);
+    }
+
+    /// <summary>
+    /// Marks a transfer/push lifecycle as active, immediately cancelling any pending reclaim timer.
+    /// Disposing the returned scope never triggers a reclaim on its own, but re-arms the debounce
+    /// if a prior scan or archive lease already requested one and total active work reaches zero.
+    /// </summary>
+    public IDisposable BeginTransferScope()
+    {
+        Timer? timerToDispose;
+        lock (_lock)
+        {
+            if (_disposed)
+                return NoOpDisposable.Instance;
+
+            _activeTransfers++;
+            timerToDispose = CancelScheduledLocked();
+        }
+
+        DisposeTimerQuietly(timerToDispose);
+        return new ActivityScope(this, isScan: false);
+    }
+
+    private void EndScan()
+    {
+        Timer? timerToDispose = null;
+        lock (_lock)
+        {
+            if (_disposed || _activeScans <= 0)
+                return;
+
+            _activeScans--;
+            _reclaimNeeded = true;
+            if (TotalActiveLocked > 0)
+                return;
+
+            timerToDispose = ArmTimerLocked();
+        }
+
+        DisposeTimerQuietly(timerToDispose);
+    }
+
+    private void EndTransfer()
+    {
+        Timer? timerToDispose = null;
+        lock (_lock)
+        {
+            if (_disposed || _activeTransfers <= 0)
+                return;
+
+            _activeTransfers--;
+            if (TotalActiveLocked > 0 || !_reclaimNeeded)
+                return;
+
+            timerToDispose = ArmTimerLocked();
+        }
+
+        DisposeTimerQuietly(timerToDispose);
+    }
+
+    private Timer? CancelScheduledLocked()
+    {
+        _scheduleGeneration++;
+        _pendingFollowUpGeneration = 0;
+        Timer? old = _timer;
+        _timer = null;
+        return old;
+    }
+
+    private Timer? ArmTimerLocked()
+    {
+        long gen = ++_scheduleGeneration;
+        Timer? old = _timer;
+        _timer = null;
+
+        Timer newTimer;
+        bool restoreFlow = false;
+        AsyncFlowControl flow = default;
+        try
+        {
+            if (!ExecutionContext.IsFlowSuppressed())
+            {
+                flow = ExecutionContext.SuppressFlow();
+                restoreFlow = true;
+            }
+            newTimer = new Timer(OnDebounceElapsed, gen, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
+        finally
+        {
+            if (restoreFlow)
+                flow.Undo();
+        }
+
+        _timer = newTimer;
+        try
+        {
+            newTimer.Change(_debounceDelay, Timeout.InfiniteTimeSpan);
+        }
+        catch (ObjectDisposedException)
+        {
+            if (ReferenceEquals(_timer, newTimer))
+                _timer = null;
+        }
+
+        return old;
     }
 
     private void OnDebounceElapsed(object? state)
@@ -135,7 +269,7 @@ public sealed class ArchiveIdleMemoryReclaimer : IDisposable
         Timer? timerToDispose;
         lock (_lock)
         {
-            if (_disposed || _activeCount != 0 || gen != _scheduleGeneration)
+            if (_disposed || TotalActiveLocked != 0 || !_reclaimNeeded || gen != _scheduleGeneration)
                 return;
 
             timerToDispose = _timer;
@@ -152,8 +286,29 @@ public sealed class ArchiveIdleMemoryReclaimer : IDisposable
 
         DisposeTimerQuietly(timerToDispose);
 
+        bool firstPass = true;
         while (true)
         {
+            lock (_lock)
+            {
+                long followUp = _pendingFollowUpGeneration;
+                _pendingFollowUpGeneration = 0;
+
+                bool canRun = !_disposed && TotalActiveLocked == 0 && _reclaimNeeded &&
+                    (firstPass
+                        ? (gen == _scheduleGeneration || (followUp != 0 && followUp == _scheduleGeneration))
+                        : (followUp != 0 && followUp == _scheduleGeneration));
+                firstPass = false;
+
+                if (!canRun)
+                {
+                    _reclaimInFlight = false;
+                    return;
+                }
+
+                _reclaimNeeded = false;
+            }
+
             try
             {
                 _reclaimAction();
@@ -161,17 +316,6 @@ public sealed class ArchiveIdleMemoryReclaimer : IDisposable
             catch
             {
                 // Swallow exceptions so a background timer callback can never crash the app.
-            }
-
-            lock (_lock)
-            {
-                long followUp = _pendingFollowUpGeneration;
-                _pendingFollowUpGeneration = 0;
-                if (!_disposed && _activeCount == 0 && followUp != 0 && followUp == _scheduleGeneration)
-                    continue;
-
-                _reclaimInFlight = false;
-                return;
             }
         }
 
@@ -188,10 +332,8 @@ public sealed class ArchiveIdleMemoryReclaimer : IDisposable
                 return;
 
             _disposed = true;
-            _scheduleGeneration++;
-            _pendingFollowUpGeneration = 0;
-            timerToDispose = _timer;
-            _timer = null;
+            _reclaimNeeded = false;
+            timerToDispose = CancelScheduledLocked();
         }
 
         DisposeTimerQuietly(timerToDispose);
@@ -202,5 +344,38 @@ public sealed class ArchiveIdleMemoryReclaimer : IDisposable
         if (timer == null)
             return;
         try { timer.Dispose(); } catch { }
+    }
+
+    private sealed class ActivityScope : IDisposable
+    {
+        private readonly ArchiveIdleMemoryReclaimer _owner;
+        private readonly bool _isScan;
+        private int _disposed;
+
+        public ActivityScope(ArchiveIdleMemoryReclaimer owner, bool isScan)
+        {
+            _owner = owner;
+            _isScan = isScan;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
+            if (_isScan)
+                _owner.EndScan();
+            else
+                _owner.EndTransfer();
+        }
+    }
+
+    private sealed class NoOpDisposable : IDisposable
+    {
+        public static readonly NoOpDisposable Instance = new();
+
+        public void Dispose()
+        {
+        }
     }
 }
