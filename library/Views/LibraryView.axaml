@@ -87,7 +87,7 @@
           </Border>
           <StackPanel Spacing="1" VerticalAlignment="Center">
             <TextBlock Text="PKG Sender" FontSize="17" FontWeight="Bold" Foreground="#F4F4F5" LetterSpacing="0.1"/>
-            <TextBlock Text="LAN installer for PS4 &amp; PS5  ·  by Loopayeh" FontSize="10.5" Foreground="#A1A1AA"/>
+            <TextBlock Text="LAN installer for PS4 &amp; PS5  ·  by Loopayeh &amp; Razor221" FontSize="10.5" Foreground="#A1A1AA"/>
           </StackPanel>
         </StackPanel>
 

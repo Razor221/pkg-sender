@@ -17,8 +17,8 @@ namespace LoopDPI.Core;
 /// </summary>
 public static class UpdateService
 {
-    public const string AppVersion = "v1.3.6";
-    public const string UpdateRepo = "Loopayeh/pkg-sender";
+    public const string AppVersion = "v1.0.1";
+    public const string UpdateRepo = "Razor221/pkg-sender-enhanced";
 
     /// <summary>How this build is packaged; only TarGz self-updates on Linux.</summary>
     public enum LinuxFlavor { None, TarGz, Deb, AppImage }
@@ -34,7 +34,7 @@ public static class UpdateService
     }
 
     public sealed record Asset(string Name, string Url, long Size);
-    public sealed record Release(string Tag, string Name, string Body, List<Asset> Assets);
+    public sealed record Release(string Tag, string Name, string Body, List<Asset> Assets, string? HtmlUrl = null);
 
     public static int[] ParseVersion(string? s)
     {
@@ -84,6 +84,9 @@ public static class UpdateService
             if (string.IsNullOrEmpty(tag)) return null;
             string name = root.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? tag) : tag;
             string body = root.TryGetProperty("body", out var bEl) ? (bEl.GetString() ?? "") : "";
+            string? htmlUrl = root.TryGetProperty("html_url", out var hEl) && hEl.ValueKind == JsonValueKind.String
+                ? hEl.GetString()
+                : null;
             var assets = new List<Asset>();
             if (root.TryGetProperty("assets", out var aEl) && aEl.ValueKind == JsonValueKind.Array)
             {
@@ -96,9 +99,61 @@ public static class UpdateService
                     assets.Add(new Asset(an, url, sz));
                 }
             }
-            return new Release(tag, name, body, assets);
+            return new Release(tag, name, body, assets, htmlUrl);
         }
         catch { return null; }
+    }
+
+    public static string GetReleasePageUrl(Release? info, string? repo = null)
+    {
+        string? rawUrl = info?.HtmlUrl?.Trim();
+        if (!string.IsNullOrEmpty(rawUrl)
+            && Uri.IsWellFormedUriString(rawUrl, UriKind.Absolute)
+            && Uri.TryCreate(rawUrl, UriKind.Absolute, out Uri? uri)
+            && string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+            && uri.IsDefaultPort
+            && string.IsNullOrEmpty(uri.UserInfo)
+            && (string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(uri.Host, "www.github.com", StringComparison.OrdinalIgnoreCase)))
+        {
+            return uri.AbsoluteUri;
+        }
+
+        string effectiveRepo = repo ?? Environment.GetEnvironmentVariable("PKGSENDER_UPDATE_REPO") ?? UpdateRepo;
+        if (!IsSafeRepoSlug(effectiveRepo))
+            effectiveRepo = UpdateRepo;
+
+        return $"https://github.com/{effectiveRepo}/releases/latest";
+    }
+
+    private static bool IsSafeRepoSlug(string? slug)
+    {
+        if (string.IsNullOrEmpty(slug) || slug.Contains("..", StringComparison.Ordinal))
+            return false;
+
+        int slash = slug.IndexOf('/');
+        if (slash <= 0 || slash == slug.Length - 1 || slug.IndexOf('/', slash + 1) >= 0)
+            return false;
+
+        ReadOnlySpan<char> owner = slug.AsSpan(0, slash);
+        ReadOnlySpan<char> name = slug.AsSpan(slash + 1);
+        if (owner.SequenceEqual(".") || name.SequenceEqual("."))
+            return false;
+
+        return IsSafeSlugSegment(owner) && IsSafeSlugSegment(name);
+    }
+
+    private static bool IsSafeSlugSegment(ReadOnlySpan<char> segment)
+    {
+        foreach (char c in segment)
+        {
+            bool ok = (c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9')
+                || c == '.' || c == '_' || c == '-';
+            if (!ok) return false;
+        }
+        return true;
     }
 
     public static Asset? PickSetupAsset(Release? info)

@@ -8,6 +8,7 @@ using Xunit;
 
 namespace LoopDPI.Core.Tests;
 
+[Collection("UpdateServiceEnv")]
 public class UpdateServiceNetworkTests : IDisposable
 {
     private const string ReleaseJson = """

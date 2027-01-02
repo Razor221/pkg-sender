@@ -16,7 +16,11 @@ namespace LoopDPI.Core.Tests;
 internal sealed class TestHttpServer : IDisposable
 {
     private readonly TcpListener _listener;
+    private volatile IReadOnlyDictionary<string, string> _lastHeaders =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
     public string BaseUrl { get; }
+    public IReadOnlyDictionary<string, string> LastHeaders => _lastHeaders;
 
     public TestHttpServer(Func<string, (int status, string body)> respond)
     {
@@ -40,7 +44,7 @@ internal sealed class TestHttpServer : IDisposable
         }
     }
 
-    private static async Task HandleAsync(TcpClient client, Func<string, (int, string)> respond)
+    private async Task HandleAsync(TcpClient client, Func<string, (int, string)> respond)
     {
         using (client)
         {
@@ -57,7 +61,20 @@ internal sealed class TestHttpServer : IDisposable
                     got += r;
                 }
                 string req = Encoding.ASCII.GetString(buf, 0, got);
-                string path = req.Split(' ')[1..2].FirstOrDefault() ?? "/";
+                string[] lines = req.Split("\r\n");
+                var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 1; i < lines.Length; i++)
+                {
+                    string line = lines[i];
+                    if (line.Length == 0) break;
+                    int colon = line.IndexOf(':');
+                    if (colon <= 0) continue;
+                    string key = line[..colon].Trim();
+                    string value = line[(colon + 1)..].Trim();
+                    headers[key] = value;
+                }
+                _lastHeaders = headers;
+                string path = (lines.FirstOrDefault() ?? "").Split(' ')[1..2].FirstOrDefault() ?? "/";
                 var (status, body) = respond(path);
                 byte[] payload = Encoding.UTF8.GetBytes(body);
                 string reason = status switch { 200 => "OK", 404 => "Not Found", _ => "Error" };
