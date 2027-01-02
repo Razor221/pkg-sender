@@ -564,23 +564,52 @@ public static class Ps4Installer
         return Array.Empty<byte>();
     }
 
-    private static async Task<Socket?> ConnectPayloadAsync(string ip)
+    private static readonly int[] DefaultPayloadPorts = { 9090, 9021, 9020 };
+    internal const int DefaultPayloadConnectTimeoutMs = 3000;
+    internal const int PayloadSendTimeoutMs = 3000;
+    internal const int DefaultRetryDelayBaseMs = 2000;
+    internal const int CallbackSendTimeoutMs = 5000;
+
+    private static async Task<Socket?> ConnectPayloadAsync(
+        string ip,
+        int[]? ports = null,
+        int connectTimeoutMs = DefaultPayloadConnectTimeoutMs,
+        CancellationToken ct = default)
     {
-        foreach (int port in new[] { 9090, 9021, 9020 })
+        ct.ThrowIfCancellationRequested();
+        IPAddress addr;
+        try { addr = IPAddress.Parse(ip); }
+        catch { return null; }
+
+        int effectiveTimeoutMs = connectTimeoutMs > 0 ? connectTimeoutMs : DefaultPayloadConnectTimeoutMs;
+        foreach (int port in ports is { Length: > 0 } ? ports : DefaultPayloadPorts)
         {
+            ct.ThrowIfCancellationRequested();
             var sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
             {
                 NoDelay = true,
-                SendTimeout = 3000,
+                SendTimeout = PayloadSendTimeoutMs,
                 ReceiveTimeout = 3000,
             };
             try
             {
-                using var cts = new CancellationTokenSource(3000);
-                await sock.ConnectAsync(new IPEndPoint(IPAddress.Parse(ip), port), cts.Token);
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                cts.CancelAfter(effectiveTimeoutMs);
+                await sock.ConnectAsync(new IPEndPoint(addr, port), cts.Token).ConfigureAwait(false);
                 if (sock.Connected) return sock;
+                sock.Dispose();
             }
-            catch { sock.Dispose(); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                sock.Dispose();
+                throw;
+            }
+            catch
+            {
+                sock.Dispose();
+                if (ct.IsCancellationRequested)
+                    ct.ThrowIfCancellationRequested();
+            }
         }
         return null;
     }
@@ -605,9 +634,36 @@ public static class Ps4Installer
     /// inject would start a DUPLICATE install (double console notification).
     /// No callback → honest fail, manual ⟳ Reinstall.
     /// </summary>
-    public static async Task<(bool Ok, string Reply)> PushGoldHenAsync(
-        string psIp, string pcIp, string fileUrl, PkgInfo pkg, int fileServerPort = 9898, int timeoutSec = 15, int attempts = 3)
+    public static Task<(bool Ok, string Reply)> PushGoldHenAsync(
+        string psIp, string pcIp, string fileUrl, PkgInfo pkg,
+        int fileServerPort = 9898, int timeoutSec = 15, int attempts = 3,
+        CancellationToken ct = default)
+        => PushGoldHenCoreAsync(
+            psIp, pcIp, fileUrl, pkg, fileServerPort,
+            TimeSpan.FromSeconds(timeoutSec), attempts,
+            payloadPorts: null,
+            connectTimeoutMs: DefaultPayloadConnectTimeoutMs,
+            retryDelayBaseMs: DefaultRetryDelayBaseMs,
+            callbackBindAddress: null,
+            ct: ct);
+
+    internal static async Task<(bool Ok, string Reply)> PushGoldHenCoreAsync(
+        string psIp, string pcIp, string fileUrl, PkgInfo pkg,
+        int fileServerPort = 9898,
+        TimeSpan? acceptTimeout = null,
+        int attempts = 3,
+        int[]? payloadPorts = null,
+        int connectTimeoutMs = DefaultPayloadConnectTimeoutMs,
+        int retryDelayBaseMs = DefaultRetryDelayBaseMs,
+        IPAddress? callbackBindAddress = null,
+        Action<int>? onAttempt = null,
+        Action<int>? onRetryDelay = null,
+        Action<int>? onWaitingForCallback = null,
+        Action<Socket>? onCallbackSocketConfigured = null,
+        CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
+
         byte[] payload = LoadPayload();
         if (payload.Length == 0)
             return (false, "ps4_dpi_payload.bin missing");
@@ -621,7 +677,7 @@ public static class Ps4Installer
         using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         try
         {
-            listener.Bind(new IPEndPoint(IPAddress.Any, 0));
+            listener.Bind(new IPEndPoint(callbackBindAddress ?? IPAddress.Any, 0));
             listener.Listen(1);
         }
         catch (Exception ex)
@@ -649,8 +705,10 @@ public static class Ps4Installer
         bool injected = false;
         for (int a = 1; a <= attempts; a++)
         {
+            ct.ThrowIfCancellationRequested();
+            onAttempt?.Invoke(a);
             string tag = attempts > 1 ? $" [try {a}/{attempts}]" : "";
-            using var ps = await ConnectPayloadAsync(psIp);
+            using var ps = await ConnectPayloadAsync(psIp, payloadPorts, connectTimeoutMs, ct).ConfigureAwait(false);
             if (ps == null)
             {
                 lastErr = "binloader closed on 9090/9021/9020 — re-enable the GoldHEN Payload Server / BinLoader" + tag;
@@ -659,10 +717,18 @@ public static class Ps4Installer
             {
                 try
                 {
+                    ct.ThrowIfCancellationRequested();
                     try { ps.SendBufferSize = patched.Length; } catch { }
+                    using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    sendCts.CancelAfter(PayloadSendTimeoutMs);
                     int sent = 0;
                     while (sent < patched.Length)
-                        sent += ps.Send(patched, sent, patched.Length - sent, SocketFlags.None);
+                    {
+                        int n = await ps.SendAsync(patched.AsMemory(sent), SocketFlags.None, sendCts.Token).ConfigureAwait(false);
+                        if (n <= 0)
+                            break;
+                        sent += n;
+                    }
                     if (sent != patched.Length)
                         lastErr = "payload short-send" + tag;
                     else
@@ -671,8 +737,14 @@ public static class Ps4Installer
                         break;
                     }
                 }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
+                    if (ct.IsCancellationRequested)
+                        ct.ThrowIfCancellationRequested();
                     lastErr = "payload send failed: " + ex.Message + tag;
                 }
                 finally
@@ -683,33 +755,55 @@ public static class Ps4Installer
             }
             if (a < attempts)
             {
-                try { await Task.Delay(2000 * a); } catch { }
+                ct.ThrowIfCancellationRequested();
+                onRetryDelay?.Invoke(a);
+                int delayMs = Math.Max(0, retryDelayBaseMs * a);
+                await Task.Delay(delayMs, ct).ConfigureAwait(false);
             }
         }
         if (!injected)
             return (false, lastErr + $" (after {attempts} tries — re-enable the GoldHEN Payload Server / BinLoader on the console and retry)");
 
         // Phase 2 (once): wait for the single callback, then hand over the PKG.
+        ct.ThrowIfCancellationRequested();
+        onWaitingForCallback?.Invoke(cbPort);
+        TimeSpan effectiveAcceptTimeout = acceptTimeout ?? TimeSpan.FromSeconds(15);
+        if (effectiveAcceptTimeout < TimeSpan.Zero)
+            effectiveAcceptTimeout = TimeSpan.Zero;
         Socket? cb;
         try
         {
-            using var cts = new CancellationTokenSource(timeoutSec * 1000);
-            cb = await listener.AcceptAsync(cts.Token);
+            using var acceptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            acceptCts.CancelAfter(effectiveAcceptTimeout);
+            cb = await listener.AcceptAsync(acceptCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch
         {
+            if (ct.IsCancellationRequested)
+                ct.ThrowIfCancellationRequested();
             return (false, "payload sent but console did not call back (PC IP / firewall?) — use ⟳ Reinstall, never auto-pushed twice");
         }
-        return AnswerGoldHenCallback(cb, fileUrl, pkg);
+        if (ct.IsCancellationRequested)
+        {
+            try { cb.Dispose(); } catch { }
+            ct.ThrowIfCancellationRequested();
+        }
+        return AnswerGoldHenCallback(cb, fileUrl, pkg, onCallbackSocketConfigured);
     }
 
     /// <summary>Send the PKG info struct over an accepted console callback.</summary>
-    private static (bool Ok, string Reply) AnswerGoldHenCallback(
-        Socket cb, string fileUrl, PkgInfo pkg)
+    internal static (bool Ok, string Reply) AnswerGoldHenCallback(
+        Socket cb, string fileUrl, PkgInfo pkg, Action<Socket>? onSocketConfigured = null)
     {
         using (cb)
         {
             cb.NoDelay = true;
+            cb.SendTimeout = CallbackSendTimeoutMs;
+            onSocketConfigured?.Invoke(cb);
             byte[] urlB = Encoding.UTF8.GetBytes(fileUrl);
             byte[] nameB = Encoding.UTF8.GetBytes(string.IsNullOrWhiteSpace(pkg.Title) ? pkg.TitleId : pkg.Title);
             byte[] idB = Encoding.UTF8.GetBytes(pkg.ContentId ?? "");
@@ -736,7 +830,12 @@ public static class Ps4Installer
             {
                 int sent = 0;
                 while (sent < buf.Length)
-                    sent += cb.Send(buf, sent, buf.Length - sent, SocketFlags.None);
+                {
+                    int n = cb.Send(buf, sent, buf.Length - sent, SocketFlags.None);
+                    if (n <= 0)
+                        return (false, "callback short-send");
+                    sent += n;
+                }
             }
             catch (Exception ex) { return (false, "callback send failed: " + ex.Message); }
         }

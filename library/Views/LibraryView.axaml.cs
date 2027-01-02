@@ -4112,9 +4112,9 @@ public partial class LibraryView : UserControl
         bool leaseInstalled = false;
         bool leaseHandedOff = false;
         bool escapedWithException = false;
+        ArchiveSourceLease? archiveLease = null;
         try
         {
-            ArchiveSourceLease? archiveLease = null;
             if (item.Game.IsArchived)
             {
                 string? pwd = null;
@@ -4470,6 +4470,7 @@ public partial class LibraryView : UserControl
                         }
                         catch (Exception ex) { n = 1; pieceErr = ex.GetType().Name + ": " + ex.Message; }
                     }
+                    archiveLease = null;
                     if (!preserveCoverage && _server!.ActiveRequestsFor(id) == 0)
                         _server!.ResetServed(id);
                     _server!.RegisterManifest(id, n > 1
@@ -4494,7 +4495,7 @@ public partial class LibraryView : UserControl
                         return;
                     }
                     string manifestUrl = _server!.ManifestUrlFor(_m.PcIp, id);
-                    var g = await Ps4Installer.PushGoldHenAsync(_m.PsIp, _m.PcIp, manifestUrl, pkg, _server!.Port);
+                    var g = await Ps4Installer.PushGoldHenAsync(_m.PsIp, _m.PcIp, manifestUrl, pkg, _server!.Port, ct: pushCt);
                     ok4 = g.Ok;
                     reply4 = g.Reply;
                     method4 = "goldhen";
@@ -4625,6 +4626,11 @@ public partial class LibraryView : UserControl
             });
             _ = WatchInstallResultAsync(item, baselineRc);
         }
+        catch (OperationCanceledException) when (IsPushCancelled())
+        {
+            AbortCancelledPush();
+            return;
+        }
         catch
         {
             escapedWithException = true;
@@ -4632,10 +4638,14 @@ public partial class LibraryView : UserControl
         }
         finally
         {
+            ArchiveSourceLease? unownedLease = escapedWithException && !leaseInstalled ? archiveLease : null;
+            archiveLease = null;
             lock (_runLock)
             {
                 RemoveInFlightPushLocked(item, inFlight);
             }
+            if (unownedLease != null)
+                DisposeInBackground(unownedLease);
             if (escapedWithException && leaseInstalled && !leaseHandedOff)
                 ReleaseArchiveLease(id, force: true);
         }
