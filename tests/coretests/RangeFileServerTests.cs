@@ -22,15 +22,13 @@ namespace LoopDPI.Core.Tests;
 public class RangeFileServerTests : IDisposable
 {
     private static int _nextPort = 20200;
-    private static int AllocPort() => Interlocked.Increment(ref _nextPort);
+    internal static int AllocPort() => Interlocked.Increment(ref _nextPort);
 
     private readonly string _dir;
-    private readonly ITestOutputHelper _output;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(10) };
 
-    public RangeFileServerTests(ITestOutputHelper output)
+    public RangeFileServerTests()
     {
-        _output = output;
         _dir = Path.Combine(Path.GetTempPath(), "pkgsender_rfstest_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_dir);
     }
@@ -104,7 +102,7 @@ public class RangeFileServerTests : IDisposable
         }
     }
 
-    private static async Task WaitUntilAsync(Func<bool> predicate, TimeSpan timeout)
+    internal static async Task WaitUntilAsync(Func<bool> predicate, TimeSpan timeout)
     {
         var sw = Stopwatch.StartNew();
         while (sw.Elapsed < timeout)
@@ -648,18 +646,6 @@ public class RangeFileServerTests : IDisposable
         }
     }
 
-    private sealed class MemoryRangeSource : IRangeSource
-    {
-        private readonly byte[] _data;
-
-        public MemoryRangeSource(byte[] data) => _data = data;
-
-        public long Length => _data.Length;
-
-        public Stream OpenAt(long offset) =>
-            new MemoryStream(_data, (int)offset, _data.Length - (int)offset, writable: false);
-    }
-
     private sealed class StuckReadRangeSource : IRangeSource
     {
         private readonly int _length;
@@ -899,91 +885,6 @@ public class RangeFileServerTests : IDisposable
     }
 
     [Fact]
-    public async Task CopyBuffer_1MiB_PooledAcrossSequentialRangeGets_AvoidsPerRequestLohChurn()
-    {
-        const int copyBufSize = 1024 * 1024;
-        const int rangeLen = 1536 * 1024;
-        const int requestCount = 32;
-        const long maxAllowedAllocated = 16L * 1024 * 1024;
-
-        byte[] payload = new byte[4 * 1024 * 1024];
-        new Random(1337).NextBytes(payload);
-        var source = new MemoryRangeSource(payload);
-
-        int[] offsets = { 0, 512 * 1024, 1024 * 1024, 1536 * 1024, 2 * 1024 * 1024 };
-        var clientBuf = new byte[64 * 1024];
-
-        int port = AllocPort();
-        using var server = new RangeFileServer(new Dictionary<string, string>(), port)
-        {
-            CopyBufferSize = copyBufSize,
-        };
-        server.RegisterSource("pool", source);
-        server.Start();
-        try
-        {
-            async Task RunRangeGetAsync(int index)
-            {
-                int start = offsets[index % offsets.Length];
-                int end = start + rangeLen - 1;
-                using var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/pkg/pool.pkg");
-                req.Headers.Range = new RangeHeaderValue(start, end);
-                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
-                Assert.Equal(HttpStatusCode.PartialContent, resp.StatusCode);
-                Assert.Equal(rangeLen, resp.Content.Headers.ContentLength);
-
-                using var stream = await resp.Content.ReadAsStreamAsync();
-                int totalRead = 0;
-                while (true)
-                {
-                    int n = await stream.ReadAsync(clientBuf.AsMemory(0, clientBuf.Length));
-                    if (n == 0)
-                        break;
-                    Assert.True(
-                        clientBuf.AsSpan(0, n).SequenceEqual(payload.AsSpan(start + totalRead, n)),
-                        $"Byte mismatch on req={index} offset={start + totalRead}");
-                    totalRead += n;
-                }
-                Assert.Equal(rangeLen, totalRead);
-            }
-
-            // Warm up JIT, keep-alive connection, and ArrayPool<byte>.Shared's 1 MiB bucket.
-            await RunRangeGetAsync(0);
-            await RunRangeGetAsync(1);
-            await WaitUntilAsync(() => server.ActiveRequestsFor("pool") == 0, TimeSpan.FromSeconds(2));
-
-            long minAllocated = long.MaxValue;
-            int attemptUsed = 0;
-            for (int attempt = 1; attempt <= 3; attempt++)
-            {
-                attemptUsed = attempt;
-                long before = GC.GetTotalAllocatedBytes(precise: true);
-                for (int i = 0; i < requestCount; i++)
-                    await RunRangeGetAsync(i);
-                long allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
-                if (allocated < minAllocated)
-                    minAllocated = allocated;
-
-                await WaitUntilAsync(() => server.ActiveRequestsFor("pool") == 0, TimeSpan.FromSeconds(2));
-                if (minAllocated < maxAllowedAllocated)
-                    break;
-                if (attempt < 3)
-                    await Task.Delay(100);
-            }
-
-            _output.WriteLine(
-                $"CopyBuffer 1 MiB pool test: minAllocated={minAllocated:N0} bytes ({minAllocated / (1024.0 * 1024.0):F2} MiB) over {requestCount} x 1.5 MiB Range GETs (attempt {attemptUsed})");
-            Assert.True(
-                minAllocated < maxAllowedAllocated,
-                $"Expected < {maxAllowedAllocated:N0} bytes allocated across {requestCount} Range GETs, got {minAllocated:N0} bytes.");
-        }
-        finally
-        {
-            server.Dispose();
-        }
-    }
-
-    [Fact]
     public async Task CopyBuffer_AbandonedInFlightRead_IsNotReturnedToPool_NoCorruptionOnSubsequentRequest()
     {
         const int copyBufSize = 100_000;
@@ -1035,6 +936,125 @@ public class RangeFileServerTests : IDisposable
         }
     }
 
+}
+
+[Collection(ProcessWideMemoryCollection.Name)]
+public class RangeFileServerAllocationTests : IDisposable
+{
+    private readonly string _dir;
+    private readonly ITestOutputHelper _output;
+    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(10) };
+
+    public RangeFileServerAllocationTests(ITestOutputHelper output)
+    {
+        _output = output;
+        _dir = Path.Combine(Path.GetTempPath(), "pkgsender_rfsalloc_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_dir);
+    }
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch { }
+        _http.Dispose();
+    }
+
+    private sealed class MemoryRangeSource : IRangeSource
+    {
+        private readonly byte[] _data;
+
+        public MemoryRangeSource(byte[] data) => _data = data;
+
+        public long Length => _data.Length;
+
+        public Stream OpenAt(long offset) =>
+            new MemoryStream(_data, (int)offset, _data.Length - (int)offset, writable: false);
+    }
+
+    [Fact]
+    public async Task CopyBuffer_1MiB_PooledAcrossSequentialRangeGets_AvoidsPerRequestLohChurn()
+    {
+        const int copyBufSize = 1024 * 1024;
+        const int rangeLen = 1536 * 1024;
+        const int requestCount = 32;
+        const long maxAllowedAllocated = 16L * 1024 * 1024;
+
+        byte[] payload = new byte[4 * 1024 * 1024];
+        new Random(1337).NextBytes(payload);
+        var source = new MemoryRangeSource(payload);
+
+        int[] offsets = { 0, 512 * 1024, 1024 * 1024, 1536 * 1024, 2 * 1024 * 1024 };
+        var clientBuf = new byte[64 * 1024];
+
+        int port = RangeFileServerTests.AllocPort();
+        using var server = new RangeFileServer(new Dictionary<string, string>(), port)
+        {
+            CopyBufferSize = copyBufSize,
+        };
+        server.RegisterSource("pool", source);
+        server.Start();
+        try
+        {
+            async Task RunRangeGetAsync(int index)
+            {
+                int start = offsets[index % offsets.Length];
+                int end = start + rangeLen - 1;
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/pkg/pool.pkg");
+                req.Headers.Range = new RangeHeaderValue(start, end);
+                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+                Assert.Equal(HttpStatusCode.PartialContent, resp.StatusCode);
+                Assert.Equal(rangeLen, resp.Content.Headers.ContentLength);
+
+                using var stream = await resp.Content.ReadAsStreamAsync();
+                int totalRead = 0;
+                while (true)
+                {
+                    int n = await stream.ReadAsync(clientBuf.AsMemory(0, clientBuf.Length));
+                    if (n == 0)
+                        break;
+                    Assert.True(
+                        clientBuf.AsSpan(0, n).SequenceEqual(payload.AsSpan(start + totalRead, n)),
+                        $"Byte mismatch on req={index} offset={start + totalRead}");
+                    totalRead += n;
+                }
+                Assert.Equal(rangeLen, totalRead);
+            }
+
+            // Warm up JIT, keep-alive connection, and ArrayPool<byte>.Shared's 1 MiB bucket.
+            await RunRangeGetAsync(0);
+            await RunRangeGetAsync(1);
+            await RangeFileServerTests.WaitUntilAsync(() => server.ActiveRequestsFor("pool") == 0, TimeSpan.FromSeconds(2));
+
+            long minAllocated = long.MaxValue;
+            int attemptUsed = 0;
+            for (int attempt = 1; attempt <= 3; attempt++)
+            {
+                attemptUsed = attempt;
+                long before = GC.GetTotalAllocatedBytes(precise: true);
+                for (int i = 0; i < requestCount; i++)
+                    await RunRangeGetAsync(i);
+                long allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
+                if (allocated < minAllocated)
+                    minAllocated = allocated;
+
+                await RangeFileServerTests.WaitUntilAsync(() => server.ActiveRequestsFor("pool") == 0, TimeSpan.FromSeconds(2));
+                if (minAllocated < maxAllowedAllocated)
+                    break;
+                if (attempt < 3)
+                    await Task.Delay(100);
+            }
+
+            _output.WriteLine(
+                $"CopyBuffer 1 MiB pool test: minAllocated={minAllocated:N0} bytes ({minAllocated / (1024.0 * 1024.0):F2} MiB) over {requestCount} x 1.5 MiB Range GETs (attempt {attemptUsed})");
+            Assert.True(
+                minAllocated < maxAllowedAllocated,
+                $"Expected < {maxAllowedAllocated:N0} bytes allocated across {requestCount} Range GETs, got {minAllocated:N0} bytes.");
+        }
+        finally
+        {
+            server.Dispose();
+        }
+    }
+
     [Fact]
     public async Task PlainFile_OpenFileAt_1MiBCopyBuffer_AvoidsPerRequestFileStreamLohChurn_AndSupportsTrickleResume()
     {
@@ -1051,7 +1071,7 @@ public class RangeFileServerTests : IDisposable
         int[] offsets = { 0, 128 * 1024, 256 * 1024, 384 * 1024, 512 * 1024 };
         var clientBuf = new byte[64 * 1024];
 
-        int port = AllocPort();
+        int port = RangeFileServerTests.AllocPort();
         using var server = new RangeFileServer(new Dictionary<string, string> { ["plain"] = pkgPath }, port)
         {
             CopyBufferSize = copyBufSize,
@@ -1088,7 +1108,7 @@ public class RangeFileServerTests : IDisposable
 
             await RunRangeGetAsync(0);
             await RunRangeGetAsync(1);
-            await WaitUntilAsync(() => server.ActiveRequestsFor("plain") == 0, TimeSpan.FromSeconds(2));
+            await RangeFileServerTests.WaitUntilAsync(() => server.ActiveRequestsFor("plain") == 0, TimeSpan.FromSeconds(2));
 
             long minAllocated = long.MaxValue;
             int attemptUsed = 0;
@@ -1102,7 +1122,7 @@ public class RangeFileServerTests : IDisposable
                 if (allocated < minAllocated)
                     minAllocated = allocated;
 
-                await WaitUntilAsync(() => server.ActiveRequestsFor("plain") == 0, TimeSpan.FromSeconds(2));
+                await RangeFileServerTests.WaitUntilAsync(() => server.ActiveRequestsFor("plain") == 0, TimeSpan.FromSeconds(2));
                 if (minAllocated < maxAllowedAllocated)
                     break;
                 if (attempt < 3)
@@ -1145,7 +1165,7 @@ public class RangeFileServerTests : IDisposable
             }
             Assert.Equal(trickleLen, received.Length);
             Assert.Equal(payload.AsSpan(trickleStart, trickleLen).ToArray(), received.ToArray());
-            await WaitUntilAsync(() => server.ActiveRequestsFor("plain") == 0, TimeSpan.FromSeconds(2));
+            await RangeFileServerTests.WaitUntilAsync(() => server.ActiveRequestsFor("plain") == 0, TimeSpan.FromSeconds(2));
         }
         finally
         {
@@ -1180,7 +1200,7 @@ public class RangeFileServerTests : IDisposable
         int[] offsets = { 0, 128 * 1024, 256 * 1024, 384 * 1024, 512 * 1024 };
         var clientBuf = new byte[64 * 1024];
 
-        int port = AllocPort();
+        int port = RangeFileServerTests.AllocPort();
         using var server = new RangeFileServer(new Dictionary<string, string>(), port)
         {
             CopyBufferSize = copyBufSize,
@@ -1216,7 +1236,7 @@ public class RangeFileServerTests : IDisposable
 
             await RunRangeGetAsync(0);
             await RunRangeGetAsync(1);
-            await WaitUntilAsync(() => server.ActiveRequestsFor("storezip") == 0, TimeSpan.FromSeconds(2));
+            await RangeFileServerTests.WaitUntilAsync(() => server.ActiveRequestsFor("storezip") == 0, TimeSpan.FromSeconds(2));
 
             long minAllocated = long.MaxValue;
             int attemptUsed = 0;
@@ -1230,7 +1250,7 @@ public class RangeFileServerTests : IDisposable
                 if (allocated < minAllocated)
                     minAllocated = allocated;
 
-                await WaitUntilAsync(() => server.ActiveRequestsFor("storezip") == 0, TimeSpan.FromSeconds(2));
+                await RangeFileServerTests.WaitUntilAsync(() => server.ActiveRequestsFor("storezip") == 0, TimeSpan.FromSeconds(2));
                 if (minAllocated < maxAllowedAllocated)
                     break;
                 if (attempt < 3)
