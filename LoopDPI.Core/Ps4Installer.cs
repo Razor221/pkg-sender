@@ -217,12 +217,29 @@ public static class Ps4Installer
 
     private const string NexHenRawUrlError = "Expected an absolute .pkg path or an http(s) link";
 
-    private static async Task<(HttpStatusCode StatusCode, string Body)> PostRpiJsonAsync(string url, string json)
+    private static async Task<(HttpStatusCode StatusCode, string Body)> PostRpiJsonAsync(
+        string url, string json, TimeSpan? requestTimeout, CancellationToken ct)
     {
         using var content = new StringContent(json, Encoding.UTF8, "application/json");
-        using var resp = await Http.PostAsync(url, content);
-        string body = await resp.Content.ReadAsStringAsync();
-        return (resp.StatusCode, body);
+        CancellationTokenSource? linkedCts = null;
+        CancellationToken opToken = ct;
+        if (requestTimeout.HasValue)
+        {
+            TimeSpan effectiveTimeout = requestTimeout.Value < TimeSpan.Zero ? TimeSpan.Zero : requestTimeout.Value;
+            linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            linkedCts.CancelAfter(effectiveTimeout);
+            opToken = linkedCts.Token;
+        }
+        try
+        {
+            using var resp = await Http.PostAsync(url, content, opToken).ConfigureAwait(false);
+            string body = await resp.Content.ReadAsStringAsync(opToken).ConfigureAwait(false);
+            return (resp.StatusCode, body);
+        }
+        finally
+        {
+            linkedCts?.Dispose();
+        }
     }
 
     private static string BuildRpiInstallJson(string fileUrl, string? name, string? iconUrl, bool rawScheme)
@@ -290,9 +307,16 @@ public static class Ps4Installer
         return null;
     }
 
-    public static async Task<Ps4RpiPushResult> PushRpiAsync(
-        string psIp, string fileUrl, string? name = null, string? iconUrl = null, int port = 12800)
+    public static Task<Ps4RpiPushResult> PushRpiAsync(
+        string psIp, string fileUrl, string? name = null, string? iconUrl = null, int port = 12800,
+        CancellationToken ct = default)
+        => PushRpiCoreAsync(psIp, fileUrl, name, iconUrl, port, requestTimeout: null, ct: ct);
+
+    internal static async Task<Ps4RpiPushResult> PushRpiCoreAsync(
+        string psIp, string fileUrl, string? name = null, string? iconUrl = null, int port = 12800,
+        TimeSpan? requestTimeout = null, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         try
         {
             string endpoint = $"http://{psIp}:{port}/api/install";
@@ -305,7 +329,7 @@ public static class Ps4Installer
             // also answers the RPI probe) shows name/cover from these; a real
             // RPI just ignores the extra fields.
             string json = BuildRpiInstallJson(fileUrl, name, iconUrl, rawScheme: false);
-            var (status, body) = await PostRpiJsonAsync(endpoint, json);
+            var (status, body) = await PostRpiJsonAsync(endpoint, json, requestTimeout, ct).ConfigureAwait(false);
 
             // nexHEN's :12800 /api/install validates raw http(s):// prefixes without
             // calling url_decode() and rejects percent-encoded URLs with HTTP 400.
@@ -315,8 +339,9 @@ public static class Ps4Installer
                 !body.Contains("\"success\"") &&
                 body.Contains(NexHenRawUrlError, StringComparison.Ordinal))
             {
+                ct.ThrowIfCancellationRequested();
                 string rawJson = BuildRpiInstallJson(fileUrl, name, iconUrl, rawScheme: true);
-                (_, body) = await PostRpiJsonAsync(endpoint, rawJson);
+                (_, body) = await PostRpiJsonAsync(endpoint, rawJson, requestTimeout, ct).ConfigureAwait(false);
                 bool rawOk = body.Contains("\"success\"");
                 return new Ps4RpiPushResult(
                     rawOk,
@@ -340,8 +365,14 @@ public static class Ps4Installer
 
             return new Ps4RpiPushResult(true, body, Ps4InstallMethod.FlatzRpi, taskId, null);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
+            if (ct.IsCancellationRequested)
+                ct.ThrowIfCancellationRequested();
             return new Ps4RpiPushResult(false, ex.Message, Ps4InstallMethod.Unknown, null, null);
         }
     }

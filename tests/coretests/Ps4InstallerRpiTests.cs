@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
 
@@ -21,35 +23,52 @@ public class Ps4InstallerRpiTests
     private sealed class RpiMockServer : IDisposable
     {
         private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _cts = new();
         private readonly ConcurrentQueue<RecordedRequest> _requests = new();
+        private readonly ConcurrentDictionary<TcpClient, byte> _activeClients = new();
+        private readonly Task _acceptTask;
+        private int _acceptedConnections;
 
         public int Port { get; }
+        public int AcceptedConnections => Volatile.Read(ref _acceptedConnections);
         public RecordedRequest[] Requests => _requests.ToArray();
 
         public RpiMockServer(Func<RecordedRequest, (int Status, string Body)> respond)
+            : this((req, _) => Task.FromResult<(int Status, string Body)?>(respond(req)))
+        {
+        }
+
+        public RpiMockServer(Func<RecordedRequest, CancellationToken, Task<(int Status, string Body)?>> respondAsync)
         {
             _listener = new TcpListener(IPAddress.Loopback, 0);
             _listener.Start();
             Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
-            _ = AcceptLoopAsync(respond);
+            _acceptTask = AcceptLoopAsync(respondAsync, _cts.Token);
         }
 
-        private async Task AcceptLoopAsync(Func<RecordedRequest, (int Status, string Body)> respond)
+        private async Task AcceptLoopAsync(
+            Func<RecordedRequest, CancellationToken, Task<(int Status, string Body)?>> respondAsync,
+            CancellationToken ct)
         {
-            while (true)
+            while (!ct.IsCancellationRequested)
             {
                 TcpClient client;
-                try { client = await _listener.AcceptTcpClientAsync(); }
+                try { client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false); }
                 catch { return; }
-                _ = HandleAsync(client, respond);
+                Interlocked.Increment(ref _acceptedConnections);
+                _activeClients.TryAdd(client, 0);
+                _ = HandleAsync(client, respondAsync, ct);
             }
         }
 
-        private async Task HandleAsync(TcpClient client, Func<RecordedRequest, (int Status, string Body)> respond)
+        private async Task HandleAsync(
+            TcpClient client,
+            Func<RecordedRequest, CancellationToken, Task<(int Status, string Body)?>> respondAsync,
+            CancellationToken ct)
         {
-            using (client)
+            try
             {
-                try
+                using (client)
                 {
                     var stream = client.GetStream();
                     using var ms = new MemoryStream();
@@ -58,7 +77,7 @@ public class Ps4InstallerRpiTests
 
                     while (headerEnd < 0)
                     {
-                        int read = await stream.ReadAsync(buf);
+                        int read = await stream.ReadAsync(buf, ct).ConfigureAwait(false);
                         if (read == 0) return;
                         ms.Write(buf, 0, read);
                         headerEnd = FindHeaderEnd(ms.GetBuffer(), (int)ms.Length);
@@ -88,7 +107,7 @@ public class Ps4InstallerRpiTests
                     int bodyBytesHave = initial.Length - bodyStart;
                     while (bodyBytesHave < contentLength)
                     {
-                        int read = await stream.ReadAsync(buf);
+                        int read = await stream.ReadAsync(buf, ct).ConfigureAwait(false);
                         if (read == 0) break;
                         ms.Write(buf, 0, read);
                         bodyBytesHave += read;
@@ -101,7 +120,11 @@ public class Ps4InstallerRpiTests
                     var req = new RecordedRequest(method, path, body);
                     _requests.Enqueue(req);
 
-                    var (status, respBody) = respond(req);
+                    var reply = await respondAsync(req, ct).ConfigureAwait(false);
+                    if (reply == null)
+                        return;
+
+                    var (status, respBody) = reply.Value;
                     byte[] payload = Encoding.UTF8.GetBytes(respBody);
                     string reason = status switch
                     {
@@ -116,11 +139,15 @@ public class Ps4InstallerRpiTests
                                   "Content-Type: application/json\r\n" +
                                   $"Content-Length: {payload.Length}\r\n" +
                                   "Connection: close\r\n\r\n";
-                    await stream.WriteAsync(Encoding.ASCII.GetBytes(head));
-                    await stream.WriteAsync(payload);
-                    await stream.FlushAsync();
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(head), ct).ConfigureAwait(false);
+                    await stream.WriteAsync(payload, ct).ConfigureAwait(false);
+                    await stream.FlushAsync(ct).ConfigureAwait(false);
                 }
-                catch { }
+            }
+            catch { }
+            finally
+            {
+                _activeClients.TryRemove(client, out _);
             }
         }
 
@@ -134,7 +161,17 @@ public class Ps4InstallerRpiTests
             return -1;
         }
 
-        public void Dispose() => _listener.Stop();
+        public void Dispose()
+        {
+            _cts.Cancel();
+            try { _listener.Stop(); } catch { }
+            foreach (var client in _activeClients.Keys)
+            {
+                try { client.Dispose(); } catch { }
+            }
+            try { _acceptTask.Wait(TimeSpan.FromSeconds(1)); } catch { }
+            _cts.Dispose();
+        }
     }
 
     [Fact]
@@ -430,5 +467,108 @@ public class Ps4InstallerRpiTests
         {
             Ps4Installer.ControlLog = prevLog;
         }
+    }
+
+    [Fact]
+    public async Task PushRpiAsync_PreCanceledToken_AbortsImmediatelyWithZeroConnectAttempts()
+    {
+        using var server = new RpiMockServer(_ => (200, "{\"status\":\"success\"}"));
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        var sw = Stopwatch.StartNew();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            Ps4Installer.PushRpiAsync(
+                "127.0.0.1", "http://10.0.0.10:9898/pkg/Game.pkg", "Game",
+                port: server.Port, ct: cts.Token));
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(1), $"Expected immediate cancel, took {sw.Elapsed.TotalMilliseconds:F1} ms");
+        Assert.Equal(0, server.AcceptedConnections);
+        Assert.Empty(server.Requests);
+    }
+
+    [Fact]
+    public async Task PushRpiAsync_CancelDuringStalledRequest_AbortsPromptlyWithoutWaitingForHttpTimeout()
+    {
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var server = new RpiMockServer(async (_, serverCt) =>
+        {
+            arrived.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, serverCt).ConfigureAwait(false);
+            return null;
+        });
+        using var cts = new CancellationTokenSource();
+
+        var pushTask = Ps4Installer.PushRpiAsync(
+            "127.0.0.1", "http://10.0.0.10:9898/pkg/Game.pkg", "Game",
+            port: server.Port, ct: cts.Token);
+
+        await arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var sw = Stopwatch.StartNew();
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pushTask);
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Expected prompt cancel, took {sw.Elapsed.TotalMilliseconds:F1} ms");
+        Assert.Single(server.Requests);
+    }
+
+    [Fact]
+    public async Task PushRpiAsync_CancelDuringNexHenRetryStall_AbortsPromptly()
+    {
+        var attempt2Arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int call = 0;
+        using var server = new RpiMockServer(async (_, serverCt) =>
+        {
+            int n = Interlocked.Increment(ref call);
+            if (n == 1)
+                return (400, NexHenRawUrlErrorJson);
+            attempt2Arrived.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, serverCt).ConfigureAwait(false);
+            return null;
+        });
+        using var cts = new CancellationTokenSource();
+
+        var pushTask = Ps4Installer.PushRpiAsync(
+            "127.0.0.1", "http://10.0.0.10:9898/pkg/Game.pkg", "Game",
+            port: server.Port, ct: cts.Token);
+
+        await attempt2Arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var sw = Stopwatch.StartNew();
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pushTask);
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Expected prompt cancel on retry, took {sw.Elapsed.TotalMilliseconds:F1} ms");
+        Assert.Equal(2, server.Requests.Length);
+    }
+
+    [Fact]
+    public async Task PushRpiCoreAsync_TimeoutWithoutCancellation_ReturnsFailureWithoutThrowing()
+    {
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var server = new RpiMockServer(async (_, serverCt) =>
+        {
+            arrived.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, serverCt).ConfigureAwait(false);
+            return null;
+        });
+
+        var sw = Stopwatch.StartNew();
+        var res = await Ps4Installer.PushRpiCoreAsync(
+            "127.0.0.1", "http://10.0.0.10:9898/pkg/Game.pkg", "Game",
+            port: server.Port, requestTimeout: TimeSpan.FromMilliseconds(250), ct: CancellationToken.None);
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(3), $"Expected bounded timeout, took {sw.Elapsed.TotalMilliseconds:F1} ms");
+        Assert.False(res.Ok);
+        Assert.Equal(Ps4InstallMethod.Unknown, res.Method);
+        Assert.Null(res.TaskId);
+        Assert.Null(res.TargetUrl);
+        Assert.False(string.IsNullOrWhiteSpace(res.Reply));
+        Assert.Single(server.Requests);
     }
 }

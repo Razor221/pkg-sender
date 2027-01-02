@@ -4462,7 +4462,7 @@ public partial class LibraryView : UserControl
             {
                 Post(() => { item.Message = "pushing via PS4…"; });
                 string method4 = "rpi";
-                var rpi = await Ps4Installer.PushRpiAsync(_m.PsIp, url, pushTitle, iconUrl);
+                var rpi = await Ps4Installer.PushRpiAsync(_m.PsIp, url, pushTitle, iconUrl, ct: pushCt);
                 bool ok4 = rpi.Ok;
                 string reply4 = rpi.Reply;
                 Ps4InstallMethod ps4Method = rpi.Method;
