@@ -907,6 +907,7 @@ public sealed class RangeFileServer : IDisposable
         }
     }
 
+    private const int MaxKeepAliveReuses = 200;
     private int _active;
     /// <summary>Live request count (pile-up detector for the app log).</summary>
     public int ActiveRequests => _active;
@@ -987,11 +988,12 @@ public sealed class RangeFileServer : IDisposable
             // Honor client keep-alive (the console asks for it on every
             // request): the hot /pkg path loops back for the next request
             // instead of forcing a reconnect per 16MB chunk.
-            bool wantKeep = connHdr.Equals("keep-alive", StringComparison.OrdinalIgnoreCase)
-                || (httpVer.Equals("HTTP/1.1", StringComparison.OrdinalIgnoreCase)
-                    && !connHdr.Equals("close", StringComparison.OrdinalIgnoreCase));
+            bool wantKeep = !HasConnectionToken(connHdr, "close")
+                && (HasConnectionToken(connHdr, "keep-alive")
+                    || httpVer.Equals("HTTP/1.1", StringComparison.OrdinalIgnoreCase));
+            bool keepAlive = wantKeep && handled < MaxKeepAliveReuses;
             string connTail = "\r\n\r\n";
-            string connOut = (wantKeep ? "Connection: keep-alive" : "Connection: close") + connTail;
+            string connOut = (keepAlive ? "Connection: keep-alive" : "Connection: close") + connTail;
             // /catalog: JSON library for the console browser (PKG only).
             if (noQuery.Equals("/catalog", StringComparison.OrdinalIgnoreCase))
             {
@@ -1029,17 +1031,14 @@ public sealed class RangeFileServer : IDisposable
                 catch
                 {
                 }
-                var jb = Encoding.UTF8.GetBytes(json);
-                await WriteRaw(ns, $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {jb.Length}\r\n" + connOut + "", ct);
-                if (!isHead)
+                byte[]? jb = Encoding.UTF8.GetBytes(json);
+                bool wrote = await WriteResponseAsync(ns, $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {jb.Length}\r\n" + connOut, jb, isHead, ct);
+                jb = null;
+                json = string.Empty;
+                if (wrote && keepAlive)
                 {
-                    try
-                    {
-                        await ns.WriteAsync(jb, ct);
-                    }
-                    catch
-                    {
-                    }
+                    handled++;
+                    goto ReadNext;
                 }
                 return;
             }
@@ -1050,21 +1049,23 @@ public sealed class RangeFileServer : IDisposable
                 if (!_icons.TryGetValue(iconId, out var png) || png.Length == 0 ||
                     _revoked.ContainsKey(iconId))
                 {
+                    png = null;
                     Log($"icon 404 ({iconId})");
-                    await WriteRaw(ns, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n" + connOut + "not found", ct);
+                    bool wrote404 = await WriteNotFoundAsync(ns, connOut, isHead, ct);
+                    if (wrote404 && keepAlive)
+                    {
+                        handled++;
+                        goto ReadNext;
+                    }
                     return;
                 }
                 Log($"icon 200 ({iconId}, {png.Length} bytes)");
-                await WriteRaw(ns, $"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {png.Length}\r\nAccept-Ranges: bytes\r\n" + connOut + "", ct);
-                if (!isHead)
+                bool wrote = await WriteResponseAsync(ns, $"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {png.Length}\r\nAccept-Ranges: bytes\r\n" + connOut, png, isHead, ct);
+                png = null;
+                if (wrote && keepAlive)
                 {
-                    try
-                    {
-                        await ns.WriteAsync(png, ct);
-                    }
-                    catch
-                    {
-                    }
+                    handled++;
+                    goto ReadNext;
                 }
                 return;
             }
@@ -1076,15 +1077,23 @@ public sealed class RangeFileServer : IDisposable
                 if (!_revoked.ContainsKey(mid) && _manifests.TryGetValue(mid, out var mjson) && mjson.Length > 0)
                 {
                     Log("manifest 200");
-                    await WriteRaw(ns, $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {mjson.Length}\r\n" + connOut + "", ct);
-                    if (!isHead)
+                    bool wrote = await WriteResponseAsync(ns, $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {mjson.Length}\r\n" + connOut, mjson, isHead, ct);
+                    mjson = null;
+                    if (wrote && keepAlive)
                     {
-                        try { await ns.WriteAsync(mjson, ct); } catch { }
+                        handled++;
+                        goto ReadNext;
                     }
                     return;
                 }
+                mjson = null;
                 Log("manifest 404");
-                await WriteRaw(ns, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n" + connOut + "not found", ct);
+                bool wrote404 = await WriteNotFoundAsync(ns, connOut, isHead, ct);
+                if (wrote404 && keepAlive)
+                {
+                    handled++;
+                    goto ReadNext;
+                }
                 return;
             }
             string id = "pkg";
@@ -1093,7 +1102,12 @@ public sealed class RangeFileServer : IDisposable
             else if (!noQuery.Equals("/pkg", StringComparison.OrdinalIgnoreCase))
             {
                 Log("404");
-                await WriteRaw(ns, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n" + connOut + "not found", ct);
+                bool wrote404 = await WriteNotFoundAsync(ns, connOut, isHead, ct);
+                if (wrote404 && keepAlive)
+                {
+                    handled++;
+                    goto ReadNext;
+                }
                 return;
             }
 
@@ -1126,7 +1140,12 @@ public sealed class RangeFileServer : IDisposable
             if (src == null && path == null)
             {
                 Log("pkg 404");
-                await WriteRaw(ns, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n" + connOut + "not found", ct);
+                bool wrote404 = await WriteNotFoundAsync(ns, connOut, isHead, ct);
+                if (wrote404 && keepAlive)
+                {
+                    handled++;
+                    goto ReadNext;
+                }
                 return;
             }
 
@@ -1205,7 +1224,14 @@ public sealed class RangeFileServer : IDisposable
 
             if (unsatisfiable)
             {
-                await WriteRaw(ns, $"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\nAccept-Ranges: bytes\r\n" + connOut + "", ct);
+                bool wrote416 = await WriteRaw(ns, $"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\nAccept-Ranges: bytes\r\n" + connOut, ct);
+                src = null;
+                path = null;
+                if (wrote416 && keepAlive)
+                {
+                    handled++;
+                    goto ReadNext;
+                }
                 return;
             }
 
@@ -1216,12 +1242,19 @@ public sealed class RangeFileServer : IDisposable
                 h.Append($"Content-Range: bytes {start}-{end}/{size}\r\n");
             h.Append("Content-Type: application/octet-stream\r\n");
             h.Append($"Content-Length: {length}\r\n");
-            h.Append("Accept-Ranges: bytes\r\n" + connOut + "");
+            h.Append("Accept-Ranges: bytes\r\n" + connOut);
 
             if (isHead)
             {
                 Log(partial ? $"pkg HEAD 206 {start}-{end}/{size}" : $"pkg HEAD 200 {size}");
-                await WriteRaw(ns, h.ToString(), ct);
+                bool wrote = await WriteRaw(ns, h.ToString(), ct);
+                src = null;
+                path = null;
+                if (wrote && keepAlive)
+                {
+                    handled++;
+                    goto ReadNext;
+                }
                 return; // headers only, no body
             }
 
@@ -1263,7 +1296,7 @@ public sealed class RangeFileServer : IDisposable
                     catch (FileNotFoundException)
                     {
                         Log("pkg 404 (open)");
-                        await WriteRaw(ns, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n" + connOut + "not found", ct);
+                        await WriteRaw(ns, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found", ct);
                         return;
                     }
                     catch (OperationCanceledException)
@@ -1437,8 +1470,11 @@ public sealed class RangeFileServer : IDisposable
                 return;
             // Same socket, next request: the console pipelines 16MB
             // chunks over keep-alive connections instead of reconnecting.
-            if (wantKeep && handled++ < 200)
+            if (keepAlive)
+            {
+                handled++;
                 goto ReadNext;
+            }
         }
     }
 
@@ -1625,6 +1661,56 @@ public sealed class RangeFileServer : IDisposable
             return false;
         }
     }
+
+    private static bool HasConnectionToken(string headerValue, string token)
+    {
+        ReadOnlySpan<char> rest = headerValue.AsSpan();
+        while (!rest.IsEmpty)
+        {
+            int comma = rest.IndexOf(',');
+            ReadOnlySpan<char> part = comma < 0 ? rest : rest[..comma];
+            if (part.Trim().Equals(token.AsSpan(), StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (comma < 0)
+                break;
+            rest = rest[(comma + 1)..];
+        }
+        return false;
+    }
+
+    private static async Task<bool> WriteResponseAsync(
+        NetworkStream ns,
+        string headers,
+        byte[]? body,
+        bool isHead,
+        CancellationToken ct)
+    {
+        if (isHead || body == null || body.Length == 0)
+            return await WriteRaw(ns, headers, ct);
+        try
+        {
+            if (body.Length <= 64 * 1024)
+            {
+                int hdrLen = Encoding.ASCII.GetByteCount(headers);
+                var packet = new byte[hdrLen + body.Length];
+                Encoding.ASCII.GetBytes(headers, packet.AsSpan(0, hdrLen));
+                Buffer.BlockCopy(body, 0, packet, hdrLen, body.Length);
+                await ns.WriteAsync(packet, ct);
+                return true;
+            }
+            var hb = Encoding.ASCII.GetBytes(headers);
+            await ns.WriteAsync(hb, ct);
+            await ns.WriteAsync(body, ct);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static Task<bool> WriteNotFoundAsync(NetworkStream ns, string connOut, bool isHead, CancellationToken ct) =>
+        WriteRaw(ns, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n" + connOut + (isHead ? "" : "not found"), ct);
 
     private static async Task<bool> WriteRaw(NetworkStream ns, string s, CancellationToken ct)
     {

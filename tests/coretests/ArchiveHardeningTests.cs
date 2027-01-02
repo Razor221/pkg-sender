@@ -640,6 +640,271 @@ public class ArchiveHardeningTests : IDisposable
         Assert.Equal(new[] { "g1" }, requested);
     }
 
+    private static int AllocFreeLoopbackPort()
+    {
+        using var probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        return ((IPEndPoint)probe.LocalEndpoint).Port;
+    }
+
+    private static async Task<(string StatusLine, Dictionary<string, string> Headers, byte[] Body)> SendKeepAliveRequestAsync(
+        NetworkStream ns,
+        string method,
+        string path,
+        string? extraHeaders,
+        bool expectBody,
+        CancellationToken ct)
+    {
+        var req = new StringBuilder();
+        req.Append(method).Append(' ').Append(path).Append(" HTTP/1.1\r\n");
+        req.Append("Host: 127.0.0.1\r\n");
+        if (!string.IsNullOrEmpty(extraHeaders))
+            req.Append(extraHeaders);
+        req.Append("\r\n");
+        await ns.WriteAsync(Encoding.ASCII.GetBytes(req.ToString()), ct);
+
+        var headerBuf = new StringBuilder();
+        var one = new byte[1];
+        while (headerBuf.Length < 4 ||
+               headerBuf[headerBuf.Length - 4] != '\r' ||
+               headerBuf[headerBuf.Length - 3] != '\n' ||
+               headerBuf[headerBuf.Length - 2] != '\r' ||
+               headerBuf[headerBuf.Length - 1] != '\n')
+        {
+            int n = await ns.ReadAsync(one, ct);
+            if (n == 0)
+                throw new IOException($"Unexpected EOF while reading headers for {method} {path}.");
+            headerBuf.Append((char)one[0]);
+            if (headerBuf.Length > 32768)
+                throw new IOException($"Headers exceeded limit for {method} {path}.");
+        }
+
+        string rawHeaders = headerBuf.ToString();
+        string[] lines = rawHeaders[..^4].Split("\r\n");
+        string statusLine = lines[0];
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 1; i < lines.Length; i++)
+        {
+            int colon = lines[i].IndexOf(':');
+            if (colon > 0)
+                headers[lines[i][..colon].Trim()] = lines[i][(colon + 1)..].Trim();
+        }
+
+        int contentLength = 0;
+        if (expectBody && headers.TryGetValue("Content-Length", out var clText))
+            contentLength = int.Parse(clText);
+
+        var body = contentLength > 0 ? new byte[contentLength] : Array.Empty<byte>();
+        int offset = 0;
+        while (offset < body.Length)
+        {
+            int n = await ns.ReadAsync(body.AsMemory(offset, body.Length - offset), ct);
+            if (n == 0)
+                throw new IOException($"Unexpected EOF while reading body ({offset}/{body.Length}) for {method} {path}.");
+            offset += n;
+        }
+
+        return (statusLine, headers, body);
+    }
+
+    // 9b) Single TCP connection reuses keep-alive across HEAD, /icon, /catalog, /json, 404, 416, and GET 200/206.
+    [Fact]
+    public async Task RangeFileServer_KeepAlive_SingleTcpConnection_ReusesAcrossHeadIconCatalogManifestErrorsAndRangeGets()
+    {
+        var payload = BuildPattern(4096);
+        var icon = new byte[] { 0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4 };
+        const string manifest = "{\"originalFileSize\":4096,\"pieces\":[]}";
+        var requested = new List<string>();
+        int port = AllocFreeLoopbackPort();
+        using var srv = new RangeFileServer(new Dictionary<string, string>(), port)
+        {
+            CatalogProvider = () => new[]
+            {
+                new CatalogEntry { Id = "g1", Title = "Game One", TitleId = "CUSA00001", Size = payload.Length, HasIcon = true }
+            }
+        };
+        srv.RegisterSource("g1", new MemoryRangeSource(payload));
+        srv.RegisterIcon("g1", icon);
+        srv.RegisterManifest("g1", manifest);
+        srv.FileRequested += id => { lock (requested) requested.Add(id); };
+        srv.Start();
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var cl = new TcpClient();
+        await cl.ConnectAsync(IPAddress.Loopback, port, cts.Token);
+        using var ns = cl.GetStream();
+
+        var r1 = await SendKeepAliveRequestAsync(ns, "HEAD", "/pkg/g1.pkg", "Connection: keep-alive\r\n", expectBody: false, cts.Token);
+        Assert.Equal("HTTP/1.1 200 OK", r1.StatusLine);
+        Assert.Equal("keep-alive", r1.Headers["Connection"]);
+        Assert.Equal("4096", r1.Headers["Content-Length"]);
+        Assert.Equal("bytes", r1.Headers["Accept-Ranges"]);
+        Assert.Empty(requested);
+
+        var r2 = await SendKeepAliveRequestAsync(ns, "GET", "/icon/g1", "Connection: keep-alive\r\n", expectBody: true, cts.Token);
+        Assert.Equal("HTTP/1.1 200 OK", r2.StatusLine);
+        Assert.Equal("keep-alive", r2.Headers["Connection"]);
+        Assert.Equal(icon, r2.Body);
+        Assert.Empty(requested);
+
+        var r3 = await SendKeepAliveRequestAsync(ns, "HEAD", "/icon/g1", "Connection: keep-alive\r\n", expectBody: false, cts.Token);
+        Assert.Equal("HTTP/1.1 200 OK", r3.StatusLine);
+        Assert.Equal("keep-alive", r3.Headers["Connection"]);
+        Assert.Equal("8", r3.Headers["Content-Length"]);
+        Assert.Empty(requested);
+
+        var r4 = await SendKeepAliveRequestAsync(ns, "HEAD", "/pkg/g1.pkg", "Range: bytes=100-199\r\nConnection: keep-alive\r\n", expectBody: false, cts.Token);
+        Assert.Equal("HTTP/1.1 206 Partial Content", r4.StatusLine);
+        Assert.Equal("keep-alive", r4.Headers["Connection"]);
+        Assert.Equal("100", r4.Headers["Content-Length"]);
+        Assert.Equal("bytes 100-199/4096", r4.Headers["Content-Range"]);
+        Assert.Empty(requested);
+
+        var r5 = await SendKeepAliveRequestAsync(ns, "GET", "/catalog", "Connection: keep-alive\r\n", expectBody: true, cts.Token);
+        Assert.Equal("HTTP/1.1 200 OK", r5.StatusLine);
+        Assert.Equal("keep-alive", r5.Headers["Connection"]);
+        Assert.Contains("\"g1\"", Encoding.UTF8.GetString(r5.Body));
+        Assert.Empty(requested);
+
+        var r6 = await SendKeepAliveRequestAsync(ns, "GET", "/json/g1.json", "Connection: keep-alive\r\n", expectBody: true, cts.Token);
+        Assert.Equal("HTTP/1.1 200 OK", r6.StatusLine);
+        Assert.Equal("keep-alive", r6.Headers["Connection"]);
+        Assert.Equal(manifest, Encoding.UTF8.GetString(r6.Body));
+        Assert.Empty(requested);
+
+        var r7 = await SendKeepAliveRequestAsync(ns, "HEAD", "/icon/missing", "Connection: keep-alive\r\n", expectBody: false, cts.Token);
+        Assert.Equal("HTTP/1.1 404 Not Found", r7.StatusLine);
+        Assert.Equal("keep-alive", r7.Headers["Connection"]);
+        Assert.Empty(requested);
+
+        var r8 = await SendKeepAliveRequestAsync(ns, "GET", "/nope", "Connection: keep-alive\r\n", expectBody: true, cts.Token);
+        Assert.Equal("HTTP/1.1 404 Not Found", r8.StatusLine);
+        Assert.Equal("keep-alive", r8.Headers["Connection"]);
+        Assert.Equal("not found", Encoding.ASCII.GetString(r8.Body));
+        Assert.Empty(requested);
+
+        var r9 = await SendKeepAliveRequestAsync(ns, "GET", "/pkg/g1.pkg", "Range: bytes=99999-100000\r\nConnection: keep-alive\r\n", expectBody: true, cts.Token);
+        Assert.Equal("HTTP/1.1 416 Range Not Satisfiable", r9.StatusLine);
+        Assert.Equal("keep-alive", r9.Headers["Connection"]);
+        Assert.Equal("0", r9.Headers["Content-Length"]);
+        Assert.Empty(requested);
+
+        var r10 = await SendKeepAliveRequestAsync(ns, "GET", "/pkg/g1.pkg", "Connection: keep-alive\r\n", expectBody: true, cts.Token);
+        Assert.Equal("HTTP/1.1 200 OK", r10.StatusLine);
+        Assert.Equal("keep-alive", r10.Headers["Connection"]);
+        Assert.Equal(payload, r10.Body);
+        Assert.Equal(new[] { "g1" }, requested);
+
+        var r11 = await SendKeepAliveRequestAsync(ns, "GET", "/pkg/g1.pkg", "Range: bytes=512-1535\r\nConnection: keep-alive\r\n", expectBody: true, cts.Token);
+        Assert.Equal("HTTP/1.1 206 Partial Content", r11.StatusLine);
+        Assert.Equal("keep-alive", r11.Headers["Connection"]);
+        Assert.Equal("bytes 512-1535/4096", r11.Headers["Content-Range"]);
+        Assert.Equal(payload.AsSpan(512, 1024).ToArray(), r11.Body);
+        Assert.Equal(new[] { "g1", "g1" }, requested);
+
+        // 5 rapid repeat cycles of HEAD -> icon -> HEAD -> GET 206 on the exact same TCP socket.
+        var first256 = payload.AsSpan(0, 256).ToArray();
+        for (int i = 0; i < 5; i++)
+        {
+            var h1 = await SendKeepAliveRequestAsync(ns, "HEAD", "/pkg/g1.pkg", "Connection: keep-alive\r\n", expectBody: false, cts.Token);
+            Assert.Equal("HTTP/1.1 200 OK", h1.StatusLine);
+            Assert.Equal("keep-alive", h1.Headers["Connection"]);
+
+            var ic = await SendKeepAliveRequestAsync(ns, "GET", "/icon/g1", "Connection: keep-alive\r\n", expectBody: true, cts.Token);
+            Assert.Equal("HTTP/1.1 200 OK", ic.StatusLine);
+            Assert.Equal("keep-alive", ic.Headers["Connection"]);
+            Assert.Equal(icon, ic.Body);
+
+            var h2 = await SendKeepAliveRequestAsync(ns, "HEAD", "/pkg/g1.pkg", "Connection: keep-alive\r\n", expectBody: false, cts.Token);
+            Assert.Equal("HTTP/1.1 200 OK", h2.StatusLine);
+            Assert.Equal("keep-alive", h2.Headers["Connection"]);
+
+            var g = await SendKeepAliveRequestAsync(ns, "GET", "/pkg/g1.pkg", "Range: bytes=0-255\r\nConnection: keep-alive\r\n", expectBody: true, cts.Token);
+            Assert.Equal("HTTP/1.1 206 Partial Content", g.StatusLine);
+            Assert.Equal("keep-alive", g.Headers["Connection"]);
+            Assert.Equal(first256, g.Body);
+        }
+        Assert.Equal(7, requested.Count);
+
+        var finalClose = await SendKeepAliveRequestAsync(ns, "HEAD", "/pkg/g1.pkg", "Connection: close\r\n", expectBody: false, cts.Token);
+        Assert.Equal("HTTP/1.1 200 OK", finalClose.StatusLine);
+        Assert.Equal("close", finalClose.Headers["Connection"]);
+        Assert.Equal(0, await ns.ReadAsync(new byte[1], cts.Token));
+    }
+
+    // 9c) HttpClient rapid reuse across 250 requests (crossing the 200-reuse limit) + explicit Connection: close at limit.
+    [Fact]
+    public async Task RangeFileServer_KeepAlive_HttpClientRapidReuse_AndMaxReuseLimitSendsConnectionClose()
+    {
+        var payload = BuildPattern(4096);
+        var slice = payload.AsSpan(256, 1024).ToArray();
+        var icon = new byte[] { 0x89, 0x50, 0x4E, 0x47, 5, 6, 7, 8 };
+        var requested = new List<string>();
+        int port = AllocFreeLoopbackPort();
+        using var srv = new RangeFileServer(new Dictionary<string, string>(), port);
+        srv.RegisterSource("g1", new MemoryRangeSource(payload));
+        srv.RegisterIcon("g1", icon);
+        srv.FileRequested += id => { lock (requested) requested.Add(id); };
+        srv.Start();
+
+        // Part A: SocketsHttpHandler with a single pooled connection running 50 cycles (250 total requests).
+        using (var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 })
+        using (var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) })
+        {
+            string iconUrl = srv.IconUrlFor("127.0.0.1", "g1");
+            string pkgUrl = srv.UrlForPkg("127.0.0.1", "g1");
+            string nopeUrl = $"http://127.0.0.1:{port}/nope";
+
+            for (int i = 0; i < 50; i++)
+            {
+                using (var iconResp = await client.GetAsync(iconUrl))
+                {
+                    Assert.Equal(HttpStatusCode.OK, iconResp.StatusCode);
+                    Assert.Equal(icon, await iconResp.Content.ReadAsByteArrayAsync());
+                }
+                using (var headResp = await client.SendAsync(new HttpRequestMessage(HttpMethod.Head, pkgUrl)))
+                {
+                    Assert.Equal(HttpStatusCode.OK, headResp.StatusCode);
+                    Assert.Equal(payload.Length, headResp.Content.Headers.ContentLength);
+                }
+                using (var getResp = await client.GetAsync(pkgUrl))
+                {
+                    Assert.Equal(HttpStatusCode.OK, getResp.StatusCode);
+                    Assert.Equal(payload, await getResp.Content.ReadAsByteArrayAsync());
+                }
+                using (var rangeReq = new HttpRequestMessage(HttpMethod.Get, pkgUrl))
+                {
+                    rangeReq.Headers.Range = new RangeHeaderValue(256, 1279);
+                    using var rangeResp = await client.SendAsync(rangeReq);
+                    Assert.Equal(HttpStatusCode.PartialContent, rangeResp.StatusCode);
+                    Assert.Equal(slice, await rangeResp.Content.ReadAsByteArrayAsync());
+                }
+                using (var nopeResp = await client.GetAsync(nopeUrl))
+                {
+                    Assert.Equal(HttpStatusCode.NotFound, nopeResp.StatusCode);
+                    Assert.Equal("not found", await nopeResp.Content.ReadAsStringAsync());
+                }
+            }
+        }
+        Assert.Equal(100, requested.Count);
+
+        // Part B: 201 sequential HEAD requests on one raw socket; 1..200 get keep-alive, 201 gets close + clean EOF.
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var cl = new TcpClient();
+        await cl.ConnectAsync(IPAddress.Loopback, port, cts.Token);
+        using var ns = cl.GetStream();
+        for (int i = 1; i <= 200; i++)
+        {
+            var r = await SendKeepAliveRequestAsync(ns, "HEAD", "/pkg/g1.pkg", "Connection: keep-alive\r\n", expectBody: false, cts.Token);
+            Assert.Equal("HTTP/1.1 200 OK", r.StatusLine);
+            Assert.Equal("keep-alive", r.Headers["Connection"]);
+        }
+        var r201 = await SendKeepAliveRequestAsync(ns, "HEAD", "/pkg/g1.pkg", "Connection: keep-alive\r\n", expectBody: false, cts.Token);
+        Assert.Equal("HTTP/1.1 200 OK", r201.StatusLine);
+        Assert.Equal("close", r201.Headers["Connection"]);
+        Assert.Equal(0, await ns.ReadAsync(new byte[1], cts.Token));
+    }
+
     // 10) 0-byte suffix range returns 416 Range Not Satisfiable.
     [Fact]
     public async Task RangeFileServer_ZeroByteFile_SuffixRangeReturns416()
