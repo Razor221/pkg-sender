@@ -33,7 +33,7 @@ public class UpdateServiceForkTests : IDisposable
     [Fact]
     public void ForkConstants_MatchExpectedVersionAndRepo()
     {
-        Assert.Equal("v1.0.1", UpdateService.AppVersion);
+        Assert.Equal("v1.0.2", UpdateService.AppVersion);
         Assert.Equal("Razor221/pkg-sender-enhanced", UpdateService.UpdateRepo);
     }
 

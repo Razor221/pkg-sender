@@ -17,7 +17,7 @@ namespace LoopDPI.Core;
 /// </summary>
 public static class UpdateService
 {
-    public const string AppVersion = "v1.0.1";
+    public const string AppVersion = "v1.0.2";
     public const string UpdateRepo = "Razor221/pkg-sender-enhanced";
 
     /// <summary>How this build is packaged; only TarGz self-updates on Linux.</summary>
