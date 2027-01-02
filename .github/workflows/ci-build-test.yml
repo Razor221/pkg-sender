@@ -46,7 +46,7 @@ jobs:
         run: dotnet test tests/coretests/CoreTests.csproj -c Release --nologo --verbosity minimal
 
   ios:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
