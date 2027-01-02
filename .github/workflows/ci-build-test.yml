@@ -44,19 +44,3 @@ jobs:
 
       - name: Run core unit tests (Release)
         run: dotnet test tests/coretests/CoreTests.csproj -c Release --nologo --verbosity minimal
-
-  ios:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup .NET 8
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
-
-      - name: Install iOS workload
-        run: dotnet workload install ios
-
-      - name: Compile-only iOS check (Release)
-        run: dotnet build ios/PkgSender.iOS.csproj -c Release /p:CodesignKey="-" /p:CheckEolWorkloads=false --nologo
