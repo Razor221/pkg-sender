@@ -1,0 +1,369 @@
+name: Release Artifacts
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing GitHub release tag to build and attach artifacts to (e.g. v1.0.0 or v1.0.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - name: Resolve and validate release tag
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "release" ]; then
+            TAG="$RELEASE_TAG"
+          else
+            TAG="$INPUT_TAG"
+          fi
+
+          if [ -z "$TAG" ]; then
+            echo "::error::Release tag is empty."
+            exit 1
+          fi
+
+          REGEX='^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
+          if [[ ! "$TAG" =~ $REGEX ]]; then
+            echo "::error::Invalid release tag '$TAG'. Expected format like v1.0.1 or 1.0.1."
+            exit 1
+          fi
+
+          if ! gh release view "$TAG" --repo "$GH_REPO" >/dev/null; then
+            echo "::error::GitHub release '$TAG' does not exist in '$GH_REPO'. Create the release before running this workflow."
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          echo "Resolved release tag=$TAG version=$VERSION"
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+  windows-portable:
+    needs: resolve
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Verify csproj version matches release tag
+        env:
+          EXPECTED_VER: ${{ needs.resolve.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [xml]$csproj = Get-Content -LiteralPath 'library/PkgSender.csproj' -Raw
+          $node = $csproj.SelectSingleNode('/Project/PropertyGroup/Version')
+          $csprojVer = if ($null -ne $node) { $node.InnerText.Trim() } else { '' }
+          if ([string]::IsNullOrWhiteSpace($csprojVer)) {
+            throw 'Could not parse <Version> from library/PkgSender.csproj'
+          }
+          if ($csprojVer -ne $env:EXPECTED_VER) {
+            throw "Version mismatch: library/PkgSender.csproj <Version> is '$csprojVer', expected '$($env:EXPECTED_VER)'"
+          }
+          Write-Host "Verified library/PkgSender.csproj <Version> == $csprojVer"
+
+      - name: Run core unit tests (Release)
+        run: dotnet test tests/coretests/CoreTests.csproj -c Release --nologo --verbosity minimal
+
+      - name: Publish win-x64 portable (multi-file self-contained)
+        run: >-
+          dotnet publish library/PkgSender.csproj -c Release -r win-x64
+          --self-contained true /p:PublishSingleFile=false
+          /p:DebugType=none /p:DebugSymbols=false
+          -o publish --nologo -v q
+
+      - name: Stage and pack flat portable zip
+        env:
+          VER: ${{ needs.resolve.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $publishDir = (Resolve-Path 'publish').Path
+
+          if (-not (Test-Path -LiteralPath 'payload/pkg-receiver.elf')) {
+            throw 'Missing required file payload/pkg-receiver.elf'
+          }
+          Copy-Item -LiteralPath 'payload/pkg-receiver.elf' -Destination (Join-Path $publishDir 'pkg-receiver.elf') -Force
+
+          $headerDest = Join-Path $publishDir 'pkg_header.py'
+          if (-not (Test-Path -LiteralPath $headerDest)) {
+            Copy-Item -LiteralPath 'library/pkg_header.py' -Destination $headerDest -Force
+          }
+
+          $zipName = "PkgSender-$($env:VER)-portable-win-x64.zip"
+          $zipPath = Join-Path (Get-Location).Path $zipName
+          if (Test-Path -LiteralPath $zipPath) {
+            Remove-Item -LiteralPath $zipPath -Force
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $publishDir,
+            $zipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
+
+          if (-not (Test-Path -LiteralPath $zipPath) -or (Get-Item -LiteralPath $zipPath).Length -le 0) {
+            throw "Failed to create non-empty zip archive: $zipPath"
+          }
+
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName })
+            foreach ($required in @('PkgSender.exe', 'pkg-receiver.elf')) {
+              if ($entries -cnotcontains $required) {
+                $sample = ($entries | Select-Object -First 10) -join ', '
+                throw "Required root entry '$required' not found in $zipName (total=$($entries.Count); sample=$sample)"
+              }
+            }
+            Write-Host "Verified $zipName ($($entries.Count) entries; root PkgSender.exe and pkg-receiver.elf present)"
+          }
+          finally {
+            $archive.Dispose()
+          }
+
+      - name: Stage Windows portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-portable
+          path: PkgSender-${{ needs.resolve.outputs.version }}-portable-win-x64.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  linux-deb:
+    needs: resolve
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Verify csproj version matches release tag
+        env:
+          EXPECTED_VER: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          CSPROJ_VER=$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' library/PkgSender.csproj | head -n 1 | tr -d '[:space:]')
+          if [ -z "$CSPROJ_VER" ]; then
+            echo "::error::Could not parse <Version> from library/PkgSender.csproj"
+            exit 1
+          fi
+          if [ "$CSPROJ_VER" != "$EXPECTED_VER" ]; then
+            echo "::error::Version mismatch: library/PkgSender.csproj <Version> is '$CSPROJ_VER', expected '$EXPECTED_VER'"
+            exit 1
+          fi
+          echo "Verified library/PkgSender.csproj <Version> == $CSPROJ_VER"
+
+      - name: Publish linux-x64 (self-contained, single file)
+        run: >-
+          dotnet publish library/PkgSender.csproj -c Release -r linux-x64
+          --self-contained true /p:PublishSingleFile=true
+          /p:IncludeNativeLibrariesForSelfExtract=true
+          -o publish --nologo -v q
+
+      - name: Stage and build .deb package
+        env:
+          VER: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          DEST=pkgdeb/usr/lib/pkgsender
+          mkdir -p "$DEST" "pkgdeb/usr/bin" "pkgdeb/usr/share/applications" "pkgdeb/usr/share/icons/hicolor/256x256/apps" "pkgdeb/DEBIAN"
+          chmod 0755 pkgdeb/DEBIAN
+          cp publish/PkgSender "$DEST/pkgsender"
+          chmod 0755 "$DEST/pkgsender"
+          cp payload/pkg-receiver.elf "$DEST/pkg-receiver.elf"
+          cp library/pkg_header.py "$DEST/pkg_header.py"
+          cp library/Assets/logo.png "pkgdeb/usr/share/icons/hicolor/256x256/apps/pkgsender.png"
+          printf '#!/bin/sh\nexec /usr/lib/pkgsender/pkgsender "$@"\n' > "pkgdeb/usr/bin/pkgsender"
+          chmod 0755 "pkgdeb/usr/bin/pkgsender"
+          printf '[Desktop Entry]\nName=PKG Sender Enhanced\nComment=Send PS4/PS5 packages over LAN\nExec=pkgsender\nIcon=pkgsender\nTerminal=false\nType=Application\nCategories=Utility;\n' > "pkgdeb/usr/share/applications/pkgsender.desktop"
+          printf 'Package: pkgsender\nVersion: %s\nSection: utils\nPriority: optional\nArchitecture: amd64\nMaintainer: Loopayeh & Razor221 <https://github.com/Razor221/pkg-sender-enhanced>\nDescription: Send PS4/PS5 PKG files to a console over LAN.\n Self-contained Avalonia desktop app, no .NET runtime needed.\n' "$VER" > "pkgdeb/DEBIAN/control"
+
+          DEB_FILE="PkgSender-${VER}-linux-amd64.deb"
+          dpkg-deb --build pkgdeb "$DEB_FILE"
+          test -s "$DEB_FILE"
+          ls -lh "$DEB_FILE"
+
+      - name: Stage Linux .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-deb
+          path: PkgSender-${{ needs.resolve.outputs.version }}-linux-amd64.deb
+          if-no-files-found: error
+          retention-days: 1
+
+  linux-targz-appimage:
+    needs: resolve
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Verify csproj version matches release tag
+        env:
+          EXPECTED_VER: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          CSPROJ_VER=$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' library/PkgSender.csproj | head -n 1 | tr -d '[:space:]')
+          if [ -z "$CSPROJ_VER" ]; then
+            echo "::error::Could not parse <Version> from library/PkgSender.csproj"
+            exit 1
+          fi
+          if [ "$CSPROJ_VER" != "$EXPECTED_VER" ]; then
+            echo "::error::Version mismatch: library/PkgSender.csproj <Version> is '$CSPROJ_VER', expected '$EXPECTED_VER'"
+            exit 1
+          fi
+          echo "Verified library/PkgSender.csproj <Version> == $CSPROJ_VER"
+
+      - name: Run core unit tests (Release)
+        run: dotnet test tests/coretests/CoreTests.csproj -c Release --nologo --verbosity minimal
+
+      - name: Publish linux-x64 (self-contained, single file)
+        run: >-
+          dotnet publish library/PkgSender.csproj -c Release -r linux-x64
+          --self-contained true /p:PublishSingleFile=true
+          /p:IncludeNativeLibrariesForSelfExtract=true
+          -o publish --nologo -v q
+
+      - name: Stage portable tar.gz
+        env:
+          VER: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          chmod +x publish/PkgSender
+          cp payload/pkg-receiver.elf publish/pkg-receiver.elf
+          cp library/pkg_header.py publish/pkg_header.py
+          TAR_FILE="PkgSender-${VER}-linux-x64.tar.gz"
+          tar -czf "$TAR_FILE" \
+            -C publish PkgSender pkg-receiver.elf pkg_header.py \
+            -C "$GITHUB_WORKSPACE/packaging" README-linux.txt
+          test -s "$TAR_FILE"
+          tar -tzf "$TAR_FILE"
+
+      - name: Build AppImage
+        env:
+          VER: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p AppDir/usr/bin AppDir/usr/share/icons/hicolor/1024x1024/apps
+          cp publish/PkgSender publish/pkg-receiver.elf publish/pkg_header.py AppDir/usr/bin/
+          chmod 0755 AppDir/usr/bin/PkgSender
+          ln -sf usr/bin/PkgSender AppDir/AppRun
+          cp packaging/pkg-sender.desktop AppDir/
+          cp library/Assets/logo.png AppDir/usr/share/icons/hicolor/1024x1024/apps/pkg-sender.png
+          cp library/Assets/logo.png AppDir/pkg-sender.png
+          curl -fsSL -o appimagetool.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool.AppImage
+          APPIMAGE_FILE="PkgSender-${VER}-linux-x64.AppImage"
+          ARCH=x86_64 ./appimagetool.AppImage --appimage-extract-and-run AppDir "$APPIMAGE_FILE"
+          test -s "$APPIMAGE_FILE"
+          ls -lh "PkgSender-${VER}-linux-x64.tar.gz" "$APPIMAGE_FILE"
+
+      - name: Stage Linux tar.gz and AppImage artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-targz-appimage
+          path: |
+            PkgSender-${{ needs.resolve.outputs.version }}-linux-x64.tar.gz
+            PkgSender-${{ needs.resolve.outputs.version }}-linux-x64.AppImage
+          if-no-files-found: error
+          retention-days: 1
+
+  upload-release:
+    needs: [resolve, windows-portable, linux-deb, linux-targz-appimage]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify expected assets and generate SHA256SUMS.txt
+        env:
+          VER: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          EXPECTED=(
+            "PkgSender-${VER}-portable-win-x64.zip"
+            "PkgSender-${VER}-linux-amd64.deb"
+            "PkgSender-${VER}-linux-x64.tar.gz"
+            "PkgSender-${VER}-linux-x64.AppImage"
+          )
+
+          for f in "${EXPECTED[@]}"; do
+            if [ ! -s "release-assets/$f" ]; then
+              echo "::error::Missing or empty expected release asset: release-assets/$f"
+              ls -la release-assets/
+              exit 1
+            fi
+          done
+
+          mapfile -t SORTED < <(printf '%s\n' "${EXPECTED[@]}" | LC_ALL=C sort)
+          (
+            cd release-assets
+            sha256sum "${SORTED[@]}" > SHA256SUMS.txt
+          )
+
+          test -s release-assets/SHA256SUMS.txt
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Upload assets to GitHub release
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ASSETS=(release-assets/*)
+          if [ "${#ASSETS[@]}" -ne 5 ]; then
+            echo "::error::Expected exactly 5 files in release-assets/, found ${#ASSETS[@]}"
+            ls -la release-assets/
+            exit 1
+          fi
+          gh release upload "$TAG" release-assets/* --clobber --repo "$GH_REPO"

@@ -1,0 +1,62 @@
+name: CI Build & Test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-build-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build desktop app (Release)
+        run: dotnet build library/PkgSender.csproj -c Release --nologo
+
+      - name: Run core unit tests (Release)
+        run: dotnet test tests/coretests/CoreTests.csproj -c Release --nologo --verbosity minimal
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build desktop app (Release)
+        run: dotnet build library/PkgSender.csproj -c Release --nologo
+
+      - name: Run core unit tests (Release)
+        run: dotnet test tests/coretests/CoreTests.csproj -c Release --nologo --verbosity minimal
+
+  ios:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install iOS workload
+        run: dotnet workload install ios
+
+      - name: Compile-only iOS check (Release)
+        run: dotnet build ios/PkgSender.iOS.csproj -c Release /p:CodesignKey="-" /p:CheckEolWorkloads=false --nologo
