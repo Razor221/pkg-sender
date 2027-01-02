@@ -351,7 +351,7 @@ On Linux the tar.gz and AppImage artifacts build with .NET 8 SDK only (`DOTNET=/
 
 This publishes linux-x64 to `dist/` and produces `PkgSender-X.Y.Z-linux-x64.tar.gz` and `.AppImage` there (the AppImage step downloads `appimagetool` when it is not installed). The `.deb` is built separately by the `Linux .deb` CI workflow.
 
-Automated tests (221 tests covering archive discovery/multi-volume resolution, PKG header parsing, HTTP Range streaming and pause/revoke in `RangeFileServerTests.cs`, streaming and coverage hardening in `ArchiveHardeningTests.cs`, compressed & catalog archive pause/resume in `ArchivePauseResumeTests.cs`, `TransferManager` archive pipelines, loopback flatz & nexHEN `:12800` install and remote pause/resume/cancel RPC mocks in `Ps4InstallerRpiTests.cs`, `PS4 Console` auto-select state transitions in `Ps4ConsoleSelectionTests.cs`, `NetDiscovery`, `ReceiverDeployer`, and the updater version/asset/network/Linux tar.gz contracts) run with:
+Automated tests (224 tests covering archive discovery/multi-volume resolution, PKG header parsing, HTTP Range streaming and pause/revoke in `RangeFileServerTests.cs`, streaming and coverage hardening in `ArchiveHardeningTests.cs`, compressed & catalog archive pause/resume in `ArchivePauseResumeTests.cs`, `TransferManager` archive pipelines, loopback flatz & nexHEN `:12800` install and remote pause/resume/cancel RPC mocks in `Ps4InstallerRpiTests.cs`, `PS4 Console` auto-select state transitions in `Ps4ConsoleSelectionTests.cs`, `NetDiscovery`, `ReceiverDeployer`, and the updater version/asset/network/Linux tar.gz contracts) run with:
 
 ```sh
 dotnet test tests/coretests/CoreTests.csproj

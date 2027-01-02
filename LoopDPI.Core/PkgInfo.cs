@@ -259,6 +259,9 @@ public static class PkgReader
         // LIH alone is not enough: scene backports wrap full games in LIH too.
         // A real update carries the CNT patch flag or param.json originContentVersion.
         bool isPatch = cnt.IsPatch || !string.IsNullOrWhiteSpace(originVersion);
+        // PS5 param.json has no DLC category, but the CNT header content type
+        // at +0x74 is 0x21 for add-on content (0x20/0x26 game/app).
+        bool isDlc = !isPatch && (cnt.ContentType == 0x21 || IsDlcHeuristic(title, contentId));
 
         var pars = new List<PkgParam> { new("CONTENT_ID", contentId) };
         if (!string.IsNullOrEmpty(titleId))
@@ -274,10 +277,10 @@ public static class PkgReader
             Title = title,
             ContentId = contentId,
             TitleId = titleId,
-            ContentType = isPatch ? "gp" : "",
+            ContentType = isPatch ? "gp" : isDlc ? "ac" : "",
             Platform = "PS5",
             Version = version,
-            IsDlc = IsDlcHeuristic(title, contentId),
+            IsDlc = isDlc,
             Description = $"[PS5 {(isPatch ? "Update" : cnt.IsMeta ? "Meta" : cnt.IsDebug ? "Debug" : "Retail")}] {title}",
             PackageSize = packageSizeOverride ?? input.Length,
             Digest = cnt.Digest,
@@ -293,6 +296,8 @@ public static class PkgReader
         public bool IsDebug;
         public bool IsMeta;
         public bool IsLih;
+        /// <summary>CNT header content type at +0x74: PS5 0x20/0x26 game/app, 0x21 add-on; PS4 0x1A game, 0x1B add-on.</summary>
+        public uint ContentType;
         public uint ContentFlags;
         /// <summary>PS5 update/patch CNT flag 0x40000000 (subsequent patch).</summary>
         public bool IsPatch => (ContentFlags & 0x40000000u) != 0;
@@ -410,6 +415,7 @@ public static class PkgReader
                     IsDebug = isDebug,
                     IsMeta = isMeta,
                     IsLih = isLih,
+                    ContentType = ReadU32BE(hdr, 0x74),
                     ContentFlags = ReadU32BE(hdr, 0x78),
                     ContentId = ReadAscii(hdr, 0x40, 0x30),
                     Digest = ReadDigest(input, cntBase),
@@ -669,8 +675,9 @@ public static class PkgReader
     }
 
     /// <summary>
-    /// PS5 pkgs carry no DLC category flag; match the pkgviewer heuristic
-    /// (DLC/add-on/expansion/season-pass in title or content id).
+    /// Fallback when a PS5 repack does not carry the add-on header type (0x21):
+    /// match the pkgviewer heuristic (DLC/add-on/expansion/season-pass in
+    /// title or content id).
     /// </summary>
     private static bool IsDlcHeuristic(string title, string contentId)
     {

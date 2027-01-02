@@ -40,7 +40,7 @@ public static class LibraryScanner
     private static readonly StringComparer PathComparer =
         OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
 
-    private const int CacheVersion = 10; // bump when parsing changes (icons/formats/LIH/archives/headers)
+    private const int CacheVersion = 11; // bump when parsing changes (icons/formats/LIH/archives/headers/PS5 DLC type)
     private static readonly object CacheWriteLock = new();
 
     public static List<string> LoadRoots()
