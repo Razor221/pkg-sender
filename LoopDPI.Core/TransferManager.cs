@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -56,6 +57,7 @@ public sealed class TransferManager : IDisposable
 
     private readonly List<TransferItem> _items = new();
     private readonly Stopwatch _clock = new();
+    private int _disposed;
     private long _doneBytes;
     private long _totalBytes;
 
@@ -266,14 +268,24 @@ public sealed class TransferManager : IDisposable
         string? dir = RemoteDirOf(item.RemotePath);
         if (dir != null)
         {
-            var (ok, reply) = await _client.MkdirAsync(dir, ct);
-            if (!ok && !reply.Contains("pair required"))
+            try
             {
-                // mkdir failure is non-fatal: dir may already exist.
+                var (ok, reply) = await _client.MkdirAsync(dir, ct);
+                if (!ok && !reply.Contains("pair required"))
+                {
+                    // mkdir failure is non-fatal: dir may already exist.
+                }
+                else if (!ok)
+                {
+                    Fail(item, reply);
+                    return;
+                }
             }
-            else if (!ok)
+            catch (OperationCanceledException)
             {
-                Fail(item, reply);
+                item.State = TransferState.Cancelled;
+                item.Message = "cancelled";
+                ItemChanged?.Invoke(item);
                 return;
             }
         }
@@ -341,34 +353,43 @@ public sealed class TransferManager : IDisposable
                         ItemChanged?.Invoke(item);
                     }
 
-                    using Stream fs = preparedSource != null
+                    using (Stream fs = preparedSource != null
                         ? preparedSource.OpenAt(offset)
-                        : OpenLocalAt(item.LocalPath, offset);
-                    var buf = new byte[_chunkSize];
-                    long sent = offset;
-                    item.Sent = sent;
-                    while (sent < item.Size)
+                        : OpenLocalAt(item.LocalPath, offset))
                     {
-                        WaitIfPaused(ct);
-                        ct.ThrowIfCancellationRequested();
-                        int want = (int)Math.Min(buf.Length, item.Size - sent);
-                        int got = await fs.ReadAsync(buf.AsMemory(0, want), ct);
-                        if (got == 0)
-                            break;
-                        var (wok, wreply) = await _client.WriteChunkAsync(item.RemotePath, sent, buf, got, ct);
-                        if (!wok)
+                        byte[] buf = ArrayPool<byte>.Shared.Rent(_chunkSize);
+                        try
                         {
-                            if (wreply.Contains("pair required"))
+                            long sent = offset;
+                            item.Sent = sent;
+                            while (sent < item.Size)
                             {
-                                Fail(item, wreply);
-                                return;
+                                WaitIfPaused(ct);
+                                ct.ThrowIfCancellationRequested();
+                                int want = (int)Math.Min(_chunkSize, item.Size - sent);
+                                int got = await fs.ReadAsync(buf.AsMemory(0, want), ct);
+                                if (got == 0)
+                                    break;
+                                var (wok, wreply) = await _client.WriteChunkAsync(item.RemotePath, sent, buf, got, ct);
+                                if (!wok)
+                                {
+                                    if (wreply.Contains("pair required"))
+                                    {
+                                        Fail(item, wreply);
+                                        return;
+                                    }
+                                    throw new IOException("write failed: " + wreply);
+                                }
+                                sent += got;
+                                item.Sent = sent;
+                                _doneBytes += got;
+                                ItemChanged?.Invoke(item);
                             }
-                            throw new IOException("write failed: " + wreply);
                         }
-                        sent += got;
-                        item.Sent = sent;
-                        _doneBytes += got;
-                        ItemChanged?.Invoke(item);
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(buf, clearArray: false);
+                        }
                     }
 
                     var (dok, dreply) = await _client.DoneAsync(item.RemotePath, item.Size, ct);
@@ -386,6 +407,13 @@ public sealed class TransferManager : IDisposable
                     return;
                 }
                 catch (OperationCanceledException)
+                {
+                    item.State = TransferState.Cancelled;
+                    item.Message = "cancelled";
+                    ItemChanged?.Invoke(item);
+                    return;
+                }
+                catch (Exception) when (ct.IsCancellationRequested)
                 {
                     item.State = TransferState.Cancelled;
                     item.Message = "cancelled";
@@ -428,7 +456,7 @@ public sealed class TransferManager : IDisposable
 
     private static FileStream OpenLocalAt(string path, long offset)
     {
-        var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 0, FileOptions.SequentialScan);
         fs.Seek(offset, SeekOrigin.Begin);
         return fs;
     }
@@ -449,6 +477,8 @@ public sealed class TransferManager : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
         _cts.Cancel();
         _cts.Dispose();
         _unpaused.Dispose();

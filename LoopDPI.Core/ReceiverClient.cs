@@ -15,20 +15,28 @@ namespace LoopDPI.Core;
 /// </summary>
 public sealed class ReceiverClient : IDisposable
 {
+    private static readonly int[] DefaultPorts = { 12800, 9090 };
+
     private readonly HttpClient _http;
     private readonly string[] _bases;
     private string _sticky;
 
     public ReceiverClient(string psIp, int timeoutSeconds = 0)
+        : this(psIp, DefaultPorts, timeoutSeconds > 0 ? TimeSpan.FromSeconds(timeoutSeconds) : Timeout.InfiniteTimeSpan)
     {
-        _bases = new[] { $"http://{psIp}:12800", $"http://{psIp}:9090" };
+    }
+
+    internal ReceiverClient(string psIp, int[] ports, TimeSpan? timeout = null)
+    {
+        if (ports == null || ports.Length == 0)
+            throw new ArgumentException("At least one port is required.", nameof(ports));
+        _bases = new string[ports.Length];
+        for (int i = 0; i < ports.Length; i++)
+            _bases[i] = $"http://{psIp}:{ports[i]}";
         _sticky = _bases[0];
         var h = new HttpClientHandler { UseProxy = false };
         _http = new HttpClient(h);
-        if (timeoutSeconds > 0)
-            _http.Timeout = TimeSpan.FromSeconds(timeoutSeconds);
-        else
-            _http.Timeout = Timeout.InfiniteTimeSpan;
+        _http.Timeout = timeout is { } t && t > TimeSpan.Zero ? t : Timeout.InfiniteTimeSpan;
     }
 
     private HttpRequestMessage NewRequest(HttpMethod method, string baseUrl, string path) =>
@@ -47,9 +55,11 @@ public sealed class ReceiverClient : IDisposable
 
     public async Task<(bool Ok, bool Exists, long Size, string Reply)> StatAsync(string remotePath, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         string lastErr = "";
         foreach (var b in Ordered())
         {
+        ct.ThrowIfCancellationRequested();
         try
         {
             using var req = NewRequest(HttpMethod.Get, b, "/api/files/stat" + Q(remotePath));
@@ -71,8 +81,13 @@ public sealed class ReceiverClient : IDisposable
                 return (false, false, 0, "bad stat reply: " + body);
             }
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
+            ct.ThrowIfCancellationRequested();
             lastErr = ex.Message;
         }
         }
@@ -81,9 +96,11 @@ public sealed class ReceiverClient : IDisposable
 
     public async Task<(bool Ok, string Reply)> MkdirAsync(string remotePath, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         string lastErr = "";
         foreach (var b in Ordered())
         {
+        ct.ThrowIfCancellationRequested();
         try
         {
             string json = "{\"path\":\"" + JsonEscape(remotePath) + "\"}";
@@ -98,8 +115,13 @@ public sealed class ReceiverClient : IDisposable
             }
             lastErr = body;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
+            ct.ThrowIfCancellationRequested();
             lastErr = ex.Message;
         }
         }
@@ -109,9 +131,11 @@ public sealed class ReceiverClient : IDisposable
     public async Task<(bool Ok, string Reply)> WriteChunkAsync(
         string remotePath, long offset, byte[] buf, int count, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         string lastErr = "";
         foreach (var b in Ordered())
         {
+        ct.ThrowIfCancellationRequested();
         try
         {
             using var req = NewRequest(HttpMethod.Post, b,
@@ -127,8 +151,13 @@ public sealed class ReceiverClient : IDisposable
             }
             lastErr = body;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
+            ct.ThrowIfCancellationRequested();
             lastErr = ex.Message;
         }
         }
@@ -137,9 +166,11 @@ public sealed class ReceiverClient : IDisposable
 
     public async Task<(bool Ok, string Reply)> DoneAsync(string remotePath, long size, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         string lastErr = "";
         foreach (var b in Ordered())
         {
+        ct.ThrowIfCancellationRequested();
         try
         {
             string json = "{\"path\":\"" + JsonEscape(remotePath) + "\",\"size\":" + size + "}";
@@ -154,8 +185,13 @@ public sealed class ReceiverClient : IDisposable
             }
             lastErr = body;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
+            ct.ThrowIfCancellationRequested();
             lastErr = ex.Message;
         }
         }
