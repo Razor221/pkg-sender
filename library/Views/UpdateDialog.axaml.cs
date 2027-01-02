@@ -1,9 +1,7 @@
 using System;
-using System.IO;
-using System.Threading.Tasks;
+using System.Diagnostics;
 using Avalonia.Controls;
 using Avalonia.Markup.Xaml;
-using Avalonia.Threading;
 using LoopDPI.Core;
 
 namespace PkgSender.Views;
@@ -16,59 +14,40 @@ public partial class UpdateDialog : Window
     {
         _info = info;
         AvaloniaXamlLoader.Load(this);
-        this.FindControl<TextBlock>("VersionText").Text =
-            $"{info.Name}  (you have {UpdateService.AppVersion})";
+
+        string heading = string.IsNullOrWhiteSpace(info.Name)
+            || string.Equals(info.Name.Trim(), info.Tag.Trim(), StringComparison.OrdinalIgnoreCase)
+            ? $"{UpdateService.AppVersion} → {info.Tag}"
+            : $"{info.Name}  ({UpdateService.AppVersion} → {info.Tag})";
+
+        if (this.FindControl<TextBlock>("VersionText") is { } versionText)
+            versionText.Text = heading;
+
         string[] lines = (info.Body ?? "").Split('\n');
-        this.FindControl<TextBox>("NotesBox").Text =
-            string.Join('\n', lines.Length > 12 ? lines[..12] : lines);
-        this.FindControl<Button>("LaterButton").Click += (_, _) => Close();
-        this.FindControl<Button>("InstallButton").Click += async (_, _) => await DownloadAndInstallAsync();
+        if (this.FindControl<TextBox>("NotesBox") is { } notesBox)
+            notesBox.Text = string.Join('\n', lines.Length > 12 ? lines[..12] : lines);
+
+        if (this.FindControl<Button>("LaterButton") is { } laterBtn)
+            laterBtn.Click += (_, _) => Close();
+
+        if (this.FindControl<Button>("OpenReleaseButton") is { } openBtn)
+            openBtn.Click += (_, _) => OpenReleasePage();
     }
 
-    private async Task DownloadAndInstallAsync()
+    private void OpenReleasePage()
     {
-        var prog = this.FindControl<TextBlock>("ProgressText");
-        var btn = this.FindControl<Button>("InstallButton");
-        var asset = UpdateService.PickSetupAsset(_info);
-        if (asset == null)
-        {
-            prog.Text = "No installer found in this release.";
-            return;
-        }
-        btn.IsEnabled = false;
-        prog.Text = $"Downloading {asset.Name}…";
-        string tmp = Path.Combine(Path.GetTempPath(), "pkgsender_update_" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(tmp);
-        // Asset names come from the releases API (PKGSENDER_UPDATE_API can
-        // point anywhere) — never let one escape the temp dir.
-        string dest = Path.Combine(tmp, Path.GetFileName(asset.Name));
+        string url = UpdateService.GetReleasePageUrl(_info);
         try
         {
-            await UpdateService.DownloadAsync(asset.Url, dest, (got, total) =>
-                Dispatcher.UIThread.Post(() =>
-                    prog.Text = total > 0 ? $"Downloading… {got * 100 / total}%"
-                                          : $"Downloading… {got / 1024 / 1024} MB"));
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            Close();
         }
         catch (Exception ex)
         {
-            prog.Text = "Download failed: " + ex.Message;
-            btn.IsEnabled = true;
-            return;
+            if (this.FindControl<TextBlock>("ErrorText") is { } errText)
+                errText.Text = $"Could not open the release page ({url}): {ex.Message}";
+            if (this.FindControl<Border>("ErrorBanner") is { } errBanner)
+                errBanner.IsVisible = true;
         }
-        prog.Text = "Installing — the app will close…";
-        await Task.Delay(500);
-        if (OperatingSystem.IsLinux())
-        {
-            prog.Text = "Updating — the app will restart…";
-            if (UpdateService.RunTarGzUpdateAndExit(dest))
-                Environment.Exit(0);
-            prog.Text = "Update failed (only tar.gz installs can self-update; use your package manager).";
-            btn.IsEnabled = true;
-            return;
-        }
-        if (UpdateService.RunSetupAndExit(dest))
-            Environment.Exit(0);
-        prog.Text = "Could not launch the installer.";
-        btn.IsEnabled = true;
     }
 }
